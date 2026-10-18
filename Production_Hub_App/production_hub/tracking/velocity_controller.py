@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from production_hub.integrations.panasonic_awp import speed_model
@@ -36,6 +36,16 @@ _CALM_TIME_CONSTANT = 0.30
 _CALM_START_X = 0.08
 _CALM_STOP = 0.03
 _CALM_LIMIT = 0.25
+_FILTER_ALPHA_X = 0.35
+_FILTER_BETA_X = 0.06
+_FILTER_ALPHA_Y = 0.25
+_FILTER_BETA_Y = 0.03
+_ZOOM_TIME_CONSTANT = 0.8
+_ZOOM_START = 110
+_ZOOM_STOP = 30
+_EDGE_TIME_CONSTANT = 0.25
+_EDGE_HORIZON = 0.30
+_EDGE_OUTWARD_SPEED = 0.10
 _OSCILLATION_SPEED = 0.10
 _MINIMUM_GAIN = 0.25
 _REDETECTION_JUMP = 0.25
@@ -98,6 +108,13 @@ class SmoothPtzVelocityController:
         self._last_target_x = 0.0
         self._last_target_y = 0.0
         self._pose_history: list[tuple[float, float, float]] = []
+        # Alpha-beta filtered subject position (stage units), speed (units/s)
+        # and the observation time they refer to, per axis.
+        self._filter_x: tuple[float, float, float] | None = None
+        self._filter_y: tuple[float, float, float] | None = None
+        self._zoom_request: float | None = None
+        self._zooming = False
+        self._edge_speed = (0.0, 0.0)
         # Consecutive same-direction motion readings per axis.
         self._streak_x = 0
         self._streak_y = 0
@@ -134,6 +151,10 @@ class SmoothPtzVelocityController:
         self._last_target_x = 0.0
         self._last_target_y = 0.0
         self._pose_history = []
+        self._filter_x = None
+        self._filter_y = None
+        self._zoom_request = None
+        self._zooming = False
         self._streak_x = 0
         self._streak_y = 0
         self._calm_x = 0.0
@@ -402,44 +423,43 @@ class SmoothPtzVelocityController:
                 # Head in the lower half and body off the bottom: the person
                 # stepped down or crouched, so tilt must go with them.
                 y_error = max(y_error, 0.40)
-            previous_at = self._last_observed_at
-            if self._last_live_center is None or previous_at is None:
-                self._last_live_center = (center_x, center_y)
-                self._last_observed_at = observed
-            elif (
-                abs(center_x - self._last_live_center[0]) > _REDETECTION_JUMP
-                or abs(center_y - self._last_live_center[1]) > _REDETECTION_JUMP
-            ):
-                # A box that teleports a quarter frame between two analyses
-                # is a re-detection or identity glitch, not a walk; using it
-                # as speed would fling the camera. Re-baseline instead.
-                self._last_live_center = (center_x, center_y)
-                self._last_observed_at = observed
-                self._world_vx *= 0.5
-                self._world_vy *= 0.5
-            elif observed - previous_at > 0.02:
-                # Velocity between two real detections, with the camera's own
-                # motion over that same window added back: the subject's
-                # motion as a still camera would have seen it.
-                span = observed - previous_at
-                image_vx = (center_x - self._last_live_center[0]) / span
-                image_vy = (center_y - self._last_live_center[1]) / span
-                # How far the camera really moved between the two frames,
-                # from its reported position -- not from the speed model,
-                # whose error would otherwise be mistaken for the subject
-                # moving and fed straight back as a limit cycle.
-                camera_x, camera_y = self._camera_motion(
-                    previous_at, observed, pan_span, tilt_span,
+            forced_x = x_error != center_x - 0.50
+            forced_y = y_error != center_y - 0.48
+            # Track the subject in stage coordinates (motor units, with the
+            # camera's own motion removed) through an alpha-beta filter: one
+            # wobbling Vision box -- a gesture, a phone, a lectern hiding more
+            # of the body -- barely moves the estimate, a real walk does.
+            # Live, feeding raw boxes to the controller made the picture
+            # reverse ~12 (pan) and ~29 (tilt) times a minute.
+            if observed != self._last_observed_at:
+                pan_then, tilt_then = self._pose_at(observed, actual)
+                stage_x = -pan_then + (center_x - 0.50) * pan_span
+                stage_y = tilt_then + (center_y - 0.48) * tilt_span
+                self._filter_x = _alpha_beta(
+                    self._filter_x, stage_x, observed, pan_span,
+                    _FILTER_ALPHA_X, _FILTER_BETA_X,
                 )
-                world_vx = max(-_MAXIMUM_SUBJECT_SPEED, min(_MAXIMUM_SUBJECT_SPEED, image_vx + camera_x))
-                world_vy = max(-_MAXIMUM_SUBJECT_SPEED, min(_MAXIMUM_SUBJECT_SPEED, image_vy + camera_y))
-                self._streak_x = _motion_streak(self._streak_x, world_vx)
-                self._streak_y = _motion_streak(self._streak_y, world_vy)
-                blend = 1.0 - math.exp(-span / _VELOCITY_TIME_CONSTANT)
-                self._world_vx += (world_vx - self._world_vx) * blend
-                self._world_vy += (world_vy - self._world_vy) * blend
-                self._last_live_center = (center_x, center_y)
+                self._filter_y = _alpha_beta(
+                    self._filter_y, stage_y, observed, tilt_span,
+                    _FILTER_ALPHA_Y, _FILTER_BETA_Y,
+                )
                 self._last_observed_at = observed
+                self._last_live_center = (center_x, center_y)
+            position_x, speed_x, stamp_x = self._filter_x
+            position_y, speed_y, stamp_y = self._filter_y
+            ahead_seconds = max(0.0, now - stamp_x)
+            filtered_x = (position_x + speed_x * ahead_seconds + actual.pan) / max(1.0, pan_span)
+            filtered_y = (position_y + speed_y * max(0.0, now - stamp_y) - actual.tilt) / max(1.0, tilt_span)
+            self._world_vx = speed_x / max(1.0, pan_span)
+            self._world_vy = speed_y / max(1.0, tilt_span)
+            # Urgent raw rules (clipped at an edge, stepping down) win.
+            x_error = x_error if forced_x else filtered_x
+            y_error = y_error if forced_y else filtered_y
+            # The filter already predicted to now; only the command delay
+            # remains for the pursuit's look-ahead.
+            lookahead = _COMMAND_DELAY
+            self._streak_x = 2 if abs(self._world_vx) > _WALK_THRESHOLD else 0
+            self._streak_y = 2 if abs(self._world_vy) > _WALK_THRESHOLD else 0
             # Widen rather than lose someone: a person still heading out past
             # the comfortable band is moving faster than a tight shot can
             # follow, so open the frame until they are safely inside it.
@@ -449,18 +469,29 @@ class SmoothPtzVelocityController:
             ahead_x = x_error + drift_x * lookahead
             # Edges, not just the centre: a pair splitting symmetrically keeps
             # a still centre while both sides race for the frame edges.
-            left, right = live_bounds.x, live_bounds.x + live_bounds.width
+            # Edges are smoothed (box jitter alone used to fire escapes on
+            # still groups, pumping the zoom every few seconds) and must keep
+            # moving outward, not merely twitch, to count.
+            raw_left, raw_right = live_bounds.x, live_bounds.x + live_bounds.width
+            edge_blend = 1.0 - math.exp(-elapsed / _EDGE_TIME_CONSTANT)
             edge_escape = False
-            if self._last_live_edges is not None:
-                left_ahead = left + (left - self._last_live_edges[0]) / elapsed * lookahead
-                right_ahead = right + (right - self._last_live_edges[1]) / elapsed * lookahead
+            if self._last_live_edges is None:
+                self._last_live_edges = (raw_left, raw_right)
+                self._edge_speed = (0.0, 0.0)
+            else:
+                previous_left, previous_right = self._last_live_edges
+                left = previous_left + (raw_left - previous_left) * edge_blend
+                right = previous_right + (raw_right - previous_right) * edge_blend
+                speed_left = self._edge_speed[0] + ((left - previous_left) / elapsed - self._edge_speed[0]) * edge_blend
+                speed_right = self._edge_speed[1] + ((right - previous_right) / elapsed - self._edge_speed[1]) * edge_blend
+                self._last_live_edges = (left, right)
+                self._edge_speed = (speed_left, speed_right)
+                horizon = lookahead + _EDGE_HORIZON
                 # Zooming in also pushes edges outward; that is not escape.
-                outward = 0.05 * elapsed
                 edge_escape = self._zoom_delta <= 0 and (
-                    (left_ahead < 0.04 and left < self._last_live_edges[0] - outward)
-                    or (right_ahead > 0.96 and right > self._last_live_edges[1] + outward)
+                    (left + speed_left * horizon < 0.04 and speed_left < -_EDGE_OUTWARD_SPEED)
+                    or (right + speed_right * horizon > 0.96 and speed_right > _EDGE_OUTWARD_SPEED)
                 )
-            self._last_live_edges = (left, right)
             escaping = edge_escape or (
                 abs(ahead_x) > 0.30 and x_error * drift_x > 0.0
             ) or abs(x_error) >= 0.45 or y_error >= 0.40 or (
@@ -519,6 +550,8 @@ class SmoothPtzVelocityController:
             self._last_live_center = None
             self._last_live_edges = None
             self._last_observed_at = None
+            self._filter_x = None
+            self._filter_y = None
             self._world_vx = 0.0
             self._world_vy = 0.0
             pan_error = desired.pan - actual.pan
@@ -551,8 +584,38 @@ class SmoothPtzVelocityController:
         self._aim_x = speed_model.picture_speed("pan", round(self._pan_delta), zoom)
         self._aim_y = -speed_model.picture_speed("tilt", round(self._tilt_delta), zoom)
 
-        urgent_widen = (group_tracking or live_bounds is None) and desired.zoom < actual.zoom
-        target_zoom = self._zoom_target(actual, desired, config, now, urgent_widen=urgent_widen)
+        # Calm zoom: the requested zoom follows box heights, which wobble;
+        # live the lens was moving 64% of the time. Smooth the request, start
+        # only when clearly off, and finish the move once started.
+        blend = 1.0 - math.exp(-elapsed / _ZOOM_TIME_CONSTANT)
+        if self._zoom_request is None:
+            self._zoom_request = float(desired.zoom)
+        # A request equal to the current zoom is a hold decision (a guard
+        # waiting, a partial group), not a new target; averaging it in made
+        # the target wander between two modes and the lens chase it.
+        if desired.zoom != actual.zoom:
+            self._zoom_request += (desired.zoom - self._zoom_request) * blend
+        zoom_gap = self._zoom_request - actual.zoom
+        # A lost person widens at once; a group only when the smoothed
+        # request is clearly wider (a noisy box below the current zoom used
+        # to trigger the fast group widening over and over).
+        urgent_widen = (
+            (live_bounds is None and desired.zoom < actual.zoom)
+            or (group_tracking and zoom_gap < -_ZOOM_START)
+        )
+        if self._zooming:
+            self._zooming = abs(zoom_gap) > _ZOOM_STOP
+        else:
+            self._zooming = abs(zoom_gap) > _ZOOM_START
+        calm_desired = replace(
+            desired,
+            zoom=round(self._zoom_request) if self._zooming else actual.zoom,
+        )
+        target_zoom = self._zoom_target(
+            actual,
+            desired if live_bounds is None and urgent_widen else calm_desired,
+            config, now, urgent_widen=urgent_widen,
+        )
         if live_bounds is None and target_zoom > 0:
             target_zoom = 0.0
         if escaping:
@@ -614,6 +677,18 @@ class SmoothPtzVelocityController:
             tilt=_aw_speed(self._tilt_delta),
             zoom=_aw_speed(self._zoom_delta),
         )
+
+    def _pose_at(self, moment: float, actual: PtzMotorPose) -> tuple[float, float]:
+        history = self._pose_history
+        if not history or moment >= history[-1][0]:
+            return float(actual.pan), float(actual.tilt)
+        if moment <= history[0][0]:
+            return history[0][1], history[0][2]
+        for (t0, p0, q0), (t1, p1, q1) in zip(history, history[1:]):
+            if t0 <= moment <= t1:
+                fraction = (moment - t0) / max(1e-6, t1 - t0)
+                return p0 + (p1 - p0) * fraction, q0 + (q1 - q0) * fraction
+        return float(actual.pan), float(actual.tilt)
 
     def _camera_motion(
         self, start: float, end: float, pan_span: float, tilt_span: float,
@@ -700,6 +775,34 @@ def _pursuit_axis(
     # full authority by twice the band.
     centring = _PURSUIT_GAIN * predicted * _smoothstep((abs(predicted) - hold) / hold)
     return world_speed * walking + centring
+
+
+def _alpha_beta(
+    state: tuple[float, float, float] | None,
+    measured: float,
+    stamp: float,
+    span: float,
+    alpha: float,
+    beta: float,
+) -> tuple[float, float, float]:
+    """One alpha-beta update; a quarter-frame jump re-baselines the track."""
+
+    if state is None:
+        return measured, 0.0, stamp
+    position, speed, previous = state
+    elapsed = stamp - previous
+    if elapsed <= 0.0:
+        return state
+    predicted = position + speed * elapsed
+    residual = measured - predicted
+    if abs(residual) > _REDETECTION_JUMP * span:
+        # A re-detection or identity glitch, not a walk.
+        return measured, speed * 0.5, stamp
+    position = predicted + alpha * residual
+    speed += beta * residual / elapsed
+    limit = _MAXIMUM_SUBJECT_SPEED * span
+    speed = max(-limit, min(limit, speed))
+    return position, speed, stamp
 
 
 def _calm_state(settled: bool, error: float, walking: bool, start: float, stop: float) -> bool:

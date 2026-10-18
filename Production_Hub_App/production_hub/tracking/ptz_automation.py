@@ -1723,6 +1723,14 @@ def _dev_framing(automation: PtzAutomationConfig) -> PtzAutomationConfig:
         off_podium_subject_frame_height=min(
             automation.off_podium_subject_frame_height, _DEV_OFF_PODIUM_HEIGHT,
         ),
+        # Groups filled 92% of the width, right on the escape trigger: still
+        # groups pumped the zoom in and out every few seconds.
+        group_maximum_width_occupancy=min(
+            automation.group_maximum_width_occupancy, _DEV_GROUP_MAXIMUM_WIDTH,
+        ),
+        group_minimum_width_occupancy=min(
+            automation.group_minimum_width_occupancy, _DEV_GROUP_MINIMUM_WIDTH,
+        ),
     )
 
 
@@ -1730,6 +1738,8 @@ _DEV_SUBJECT_MINIMUM = 0.60
 _DEV_SUBJECT_MAXIMUM = 0.74
 _DEV_PODIUM_HEIGHT = 0.70
 _DEV_OFF_PODIUM_HEIGHT = 0.76
+_DEV_GROUP_MAXIMUM_WIDTH = 0.80
+_DEV_GROUP_MINIMUM_WIDTH = 0.66
 
 
 def _subject_union(snapshot: TrackingSnapshot) -> NormalizedRect | None:

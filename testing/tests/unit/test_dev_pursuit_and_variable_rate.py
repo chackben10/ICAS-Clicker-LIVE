@@ -250,3 +250,65 @@ def test_dev_single_subject_framing_leaves_room_and_release_is_unchanged():
         heights[refined] = recording.final.ptz_detections[0][3]
     assert heights[True] < heights[False]
     assert heights[True] <= .80
+
+
+def _noisy_still_run(count, seed):
+    """Still people with live-like Vision box jitter, on a camera that moves
+    1.5x (pan) and 2.5x (tilt) faster than the speed model says -- the
+    conditions that made the 2026-10-18 test painful to watch."""
+    import random
+    from dataclasses import replace as _replace
+
+    rng = random.Random(seed)
+    people = [person(str(i), x=.46 + i * .06) for i in range(count)]
+    frames = [people] * 140
+
+    def jitter(video, now, index):
+        snapshot = video.tracking.values[VideoSourceKey.PTZ]
+        clone = snapshot.copy()
+        clone.subjects = tuple(
+            _replace(s, bounds=NormalizedRect(
+                s.bounds.x + rng.gauss(0, .012), s.bounds.y + rng.gauss(0, .02),
+                s.bounds.width * (1 + rng.gauss(0, .05)), s.bounds.height * (1 + rng.gauss(0, .06)),
+            ))
+            for s in snapshot.subjects
+        )
+        video.tracking.values[VideoSourceKey.PTZ] = clone
+
+    def camera(pose):
+        simulated = SimulatedPanasonic(pose, measured_rates=True)
+        simulated.rate_error = (1.5, 2.5)
+        return simulated
+
+    return run_scenario(
+        scenario('noisy-still', frames, initial_pose=pose_framing(people, occupancy=.75),
+                 motion_easing_enabled=True, tracking_refinements_enabled=True),
+        decision_interval=1 / 12, camera_factory=camera, observation_transform=jitter,
+    )
+
+
+def _reversals(values):
+    moves = [b - a for a, b in zip(values, values[1:]) if b != a]
+    return sum(1 for a, b in zip(moves, moves[1:]) if (a > 0) != (b > 0))
+
+
+@pytest.mark.parametrize('seed', [1, 2, 3])
+def test_still_speaker_with_jittery_boxes_does_not_dither(seed):
+    # Live 2026-10-18 (second run): ~12 pan and ~29 tilt reversals a minute
+    # and the lens moving 64% of the time around a mostly standing speaker.
+    recording = _noisy_still_run(1, seed)
+    settled = recording.steps[36:]  # after the initial framing
+    assert _reversals([s.pan for s in settled]) <= 1
+    assert _reversals([s.tilt for s in settled]) <= 1
+    assert len({s.zoom for s in settled}) <= 3
+
+
+@pytest.mark.parametrize('seed', [1, 2])
+def test_still_pair_with_jittery_boxes_does_not_pump_the_zoom(seed):
+    # Group framing filled 92% of the width, right on the escape trigger:
+    # box jitter fired escapes and the zoom pumped every ~6 s.
+    recording = _noisy_still_run(2, seed)
+    settled = recording.steps[48:]
+    zooms = [s.zoom for s in settled]
+    assert _reversals(zooms) <= 1
+    assert sum(1 for a, b in zip(zooms, zooms[1:]) if a != b) <= len(zooms) * .15

@@ -257,6 +257,10 @@ class SimulatedPanasonic:
         # The measured model includes the camera's own pan/tilt slowdown as it
         # zooms in; the linear one runs ~3.5x too fast at sermon zoom.
         self.measured_rates = measured_rates
+        # How much faster than the speed model the camera really moves
+        # (pan, tilt). Live 2026-10-18 tilt ran ~3x the model at mid zoom;
+        # a controller must stay calm when its model is wrong.
+        self.rate_error = (1.0, 1.0)
         self.pan_tilt_speed_commands: list[tuple[int, int]] = []
         self.zoom_speed_commands: list[int] = []
         self.absolute_commands: list[tuple[int, int, int]] = []
@@ -280,8 +284,8 @@ class SimulatedPanasonic:
             # real camera's, so reproduce the measured *picture* speed: frames
             # per second for this command and zoom, in this geometry's units.
             pan_span, tilt_span = _harness_geometry().image_axis_motor_units(self.pose)
-            state.pan -= speed_model.picture_speed("pan", pan_offset, state.zoom) * pan_span * seconds
-            state.tilt -= speed_model.picture_speed("tilt", tilt_offset, state.zoom) * tilt_span * seconds
+            state.pan -= speed_model.picture_speed("pan", pan_offset, state.zoom) * pan_span * seconds * self.rate_error[0]
+            state.tilt -= speed_model.picture_speed("tilt", tilt_offset, state.zoom) * tilt_span * seconds * self.rate_error[1]
         else:
             state.pan -= pan_offset / 49.0 * _PAN_UNITS_PER_SECOND * seconds
             state.tilt -= tilt_offset / 49.0 * _TILT_UNITS_PER_SECOND * seconds

@@ -233,6 +233,49 @@ Not yet verified live: everything in this table.
 
 Note: the production app wrote `recording_fps: 30` back into the shared profile (it held the old value in memory).
 
+## 2026-10-18 (second run): smoothness
+
+User verdict: identity better, but "it hurts to watch".
+
+Measured with `smoothness.py` (from the camera's reported pose):
+- pan reversed 12 times a minute;
+- **tilt reversed 29 times a minute, at up to 2.3 frames/s**;
+- the lens moved 64% of the time.
+
+Causes:
+- Raw Vision boxes drove the controller directly. Their jitter (gestures, a phone, lecterns, a small full-body person in a wide shot) is larger than the centring bands.
+- The tilt speed model is coarse. Its points at offsets 14/28 sit at only two zooms, and at zoom ~2570 the camera tilted ~3x faster than the model said, so tilt overshot and bounced.
+- Group framing filled 92% of the width, right on the escape trigger, so still groups pumped the zoom every ~6 s.
+
+Simulator realism:
+- `stage_rate.py --noisy` jitters PTZ boxes like live Vision.
+- `--model-error` makes the camera move 1.5x (pan) and 2.5x (tilt) faster than the model.
+- Together they reproduce the live numbers (pan 11.5/min, tilt 16/min, zoom busy 68%) where the clean sim showed 2.4 / 1.5 / 42%.
+
+Fixes (Dev only):
+- Alpha-beta filter of the subject in stage coordinates, which replaces the raw image velocity. Urgent raw rules (edge clip, step down) still win.
+- Calm zoom: a smoothed request with 110/30-unit hysteresis; hold decisions are ignored; groups widen urgently only when the smoothed request is clearly wider.
+- Escape widening uses smoothed edges and needs sustained outward motion.
+- Dev group width target 80% (was 92%), minimum 66%.
+
+Tried and reverted: low-passing the speed command and lower acceleration. The lag caused overshoot (more reversals).
+
+Results, noisy + model-error sim:
+
+| Metric | Before | After |
+|---|---|---|
+| Pan reversals/min | 11.5 | 6.2 |
+| Tilt reversals/min | 16.1 | 2.2 |
+| Zoom busy | 68% | 42% |
+| Passed (of 228) | 15 | 75 |
+
+A single still speaker is now completely still. The clean sim dropped 114 → 86: the filter notices fast walk starts a little later, which is the deliberate trade for not twitching at every box.
+
+Tests:
+- New jitter tests (still speaker; still pair) fail on aa51f05 and pass now.
+- Three older tests updated to the intended behaviour: brisk walks run Dev at its real 12/s; the small-correction test allows the calm hold's start delay; the regroup width allows the 80% group target.
+- Fast suite: 531 passed.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.
@@ -251,6 +294,10 @@ Note: the production app wrote `recording_fps: 30` back into the shared profile 
   confirm with the video.
 - `replay_lock.py TELEMETRY ARM END [--strict] [--every N]`: replay recorded
   detections through `SubjectTargetLock` to check identity changes.
+- `smoothness.py TELEMETRY START END`: picture-motion smoothness (reversals
+  and starts per minute, speed jumps, zoom busy) from the logged poses.
+- `stage_rate.py DT COUNTS OUT [--noisy] [--model-error]`: also prints
+  smoothness; use both flags to judge watchability.
 
 Run tests with main's venv: `/Users/icas/Github/ICAS-Clicker-LIVE/testing/.venv/bin/python -m pytest`
 (dev has no venv). The stage tools use the framework Python with
