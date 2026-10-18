@@ -9,7 +9,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from production_hub.core.config.models import CameraTrackingConfig
+from production_hub.core.config.models import CameraTrackingConfig, PtzAutomationConfig
 from production_hub.tracking.frame_alignment import PtzFrameAlignment
 from production_hub.tracking.framing import (
     FramingDecision,
@@ -701,6 +701,7 @@ class PtzAutomationService:
         locked_audience_matches = 0
         locked_audience_coasts = 0
         locked_held = 0
+        verified_audience_matches = 0
         if armed and config.automation.mode == "subject" and actual is not None:
             with self._lock:
                 if (
@@ -708,6 +709,7 @@ class PtzAutomationService:
                     or authority_generation != self._authority_generation
                 ):
                     return
+                self._subject_lock.strict_identity = self.tracking_refinements_enabled
                 locked = self._subject_lock.update(
                     ptz_snapshot,
                     audience_snapshot,
@@ -726,11 +728,12 @@ class PtzAutomationService:
             locked_audience_matches = locked.audience_matches
             locked_audience_coasts = locked.audience_coasts
             locked_held = locked.held_locks
+            verified_audience_matches = locked.verified_audience_matches
             all_locked_targets_in_ptz = bool(
                 locked.initialized and locked.ptz_matches == locked.lock_count
             )
         decision = self.framing.decide(
-            config.automation,
+            _dev_framing(config.automation) if self.tracking_refinements_enabled else config.automation,
             audience_snapshot,
             ptz_snapshot,
             relocalization,
@@ -799,9 +802,13 @@ class PtzAutomationService:
                     relative_pose,
                     actual=actual,
                     now=now,
+                    # Only an Audience ID the PTZ itself confirmed earns the
+                    # unbounded follow; a replacement adopted while the PTZ
+                    # was blind still faces every handoff limit.
                     audience_fresh=bool(
                         self.tracking_refinements_enabled
                         and locked_audience_matches > 0
+                        and verified_audience_matches == locked_audience_matches
                     ),
                 )
                 decision = replace(
@@ -1411,6 +1418,12 @@ class PtzAutomationService:
         setter = getattr(self.video.tracking, "set_analysis_rate", None)
         if setter is not None:
             setter(VideoSourceKey.PTZ, rate)
+        # Frames must arrive faster than they are analysed, or the fast rate
+        # is starved by the source's own preview gate.
+        publish = getattr(self.video, "set_publish_rate", None)
+        if publish is not None:
+            fast = rate is not None and rate > float(self.config.analysis_fps)
+            publish(VideoSourceKey.PTZ, _FAST_PUBLISH_FPS if fast else None)
         if rate is not None:
             # Wake the decision loop so it adopts the new rate immediately.
             self._wake.set()
@@ -1685,9 +1698,38 @@ def _centred_motor_pose(
 # Dev's variable analysis rate (see _update_analysis_rate).
 _FAST_ANALYSIS_FPS = 12.0
 _FAST_ANALYSIS_HOLD_SECONDS = 1.5
+# Source pass-through while analysing fast: a 30 fps camera then passes
+# every other frame (15/s), enough for 12 analyses a second.
+_FAST_PUBLISH_FPS = 20.0
 
 # Field-of-view multiple the PTZ opens to when a locked person leaves the shot.
 _HANDOFF_WIDENING = 1.6
+
+
+def _dev_framing(automation: PtzAutomationConfig) -> PtzAutomationConfig:
+    """Dev's single-subject composition: about 7% more margin each way.
+
+    Live 2026-10-18 the profile's 74-88% occupancy (84% at the podium) kept
+    the zoom pinned at its telephoto limit on a lectern-hidden upper body:
+    the head sat on the top edge and one step aside left the frame. The
+    shared profile and the release path keep the tuned values.
+    """
+
+    return replace(
+        automation,
+        subject_minimum_occupancy=min(automation.subject_minimum_occupancy, _DEV_SUBJECT_MINIMUM),
+        subject_maximum_occupancy=min(automation.subject_maximum_occupancy, _DEV_SUBJECT_MAXIMUM),
+        podium_subject_frame_height=min(automation.podium_subject_frame_height, _DEV_PODIUM_HEIGHT),
+        off_podium_subject_frame_height=min(
+            automation.off_podium_subject_frame_height, _DEV_OFF_PODIUM_HEIGHT,
+        ),
+    )
+
+
+_DEV_SUBJECT_MINIMUM = 0.60
+_DEV_SUBJECT_MAXIMUM = 0.74
+_DEV_PODIUM_HEIGHT = 0.70
+_DEV_OFF_PODIUM_HEIGHT = 0.76
 
 
 def _subject_union(snapshot: TrackingSnapshot) -> NormalizedRect | None:

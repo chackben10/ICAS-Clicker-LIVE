@@ -32,6 +32,10 @@ _ESCAPE_RESTORE_SPEED = 14.0
 _TIGHTEN_EDGE_MARGIN = 0.08
 _HEADROOM_TRIGGER = 0.04
 _HEADROOM_TARGET = 0.07
+_CALM_TIME_CONSTANT = 0.30
+_CALM_START_X = 0.08
+_CALM_STOP = 0.03
+_CALM_LIMIT = 0.25
 _OSCILLATION_SPEED = 0.10
 _MINIMUM_GAIN = 0.25
 _REDETECTION_JUMP = 0.25
@@ -97,6 +101,11 @@ class SmoothPtzVelocityController:
         # Consecutive same-direction motion readings per axis.
         self._streak_x = 0
         self._streak_y = 0
+        # Calm hold: smoothed centring error and whether each axis is settled.
+        self._calm_x = 0.0
+        self._calm_y = 0.0
+        self._settled_x = True
+        self._settled_y = True
 
     def reset(self) -> None:
         self._last_update = None
@@ -127,6 +136,10 @@ class SmoothPtzVelocityController:
         self._pose_history = []
         self._streak_x = 0
         self._streak_y = 0
+        self._calm_x = 0.0
+        self._calm_y = 0.0
+        self._settled_x = True
+        self._settled_y = True
 
     def halt(self) -> PtzVelocityCommand:
         self.reset()
@@ -457,6 +470,30 @@ class SmoothPtzVelocityController:
             # match the subject's speed once two agree.
             trusted_vx = self._world_vx * min(1.0, abs(self._streak_x) / 2.0)
             trusted_vy = self._world_vy * min(1.0, abs(self._streak_y) / 2.0)
+            # Calm hold. Live, a speaker standing near centre made the camera
+            # reverse every ~2.4 s by tiny steps: gestures, a phone, a lectern
+            # hiding more or less of the body all move the box centre more
+            # than the centring band. Smooth the error, start correcting only
+            # past a wider band, and settle again close to centre.
+            calm_blend = 1.0 - math.exp(-elapsed / _CALM_TIME_CONSTANT)
+            self._calm_x += (x_error - self._calm_x) * calm_blend
+            self._calm_y += (y_error - self._calm_y) * calm_blend
+            # The smoothed subject speed builds up on a real walk while
+            # gesture jitter averages out, so it releases the hold promptly.
+            walking_now = max(
+                abs(trusted_vx), abs(trusted_vy), abs(self._world_vx), abs(self._world_vy),
+            ) > 2.5 * _WALK_THRESHOLD
+            self._settled_x = _calm_state(self._settled_x, self._calm_x, walking_now, _CALM_START_X, _CALM_STOP)
+            self._settled_y = _calm_state(
+                self._settled_y, self._calm_y, walking_now,
+                max(_CALM_START_X, float(config.subject_center_deadband_y)), _CALM_STOP,
+            )
+            # Only small offsets are calmed; a subject well off centre, at an
+            # edge or stepping down keeps the raw, urgent error.
+            if not walking_now and abs(x_error) < _CALM_LIMIT:
+                x_error = 0.0 if self._settled_x else self._calm_x
+            if not walking_now and abs(y_error) < _CALM_LIMIT:
+                y_error = 0.0 if self._settled_y else self._calm_y
             target_x = _pursuit_axis(
                 x_error, trusted_vx, self._aim_x,
                 hold=_CENTER_TOLERANCE_X, lookahead=lookahead,
@@ -663,6 +700,14 @@ def _pursuit_axis(
     # full authority by twice the band.
     centring = _PURSUIT_GAIN * predicted * _smoothstep((abs(predicted) - hold) / hold)
     return world_speed * walking + centring
+
+
+def _calm_state(settled: bool, error: float, walking: bool, start: float, stop: float) -> bool:
+    if walking:
+        return False
+    if settled:
+        return abs(error) < start
+    return abs(error) < stop
 
 
 def _motion_streak(streak: int, speed: float) -> int:

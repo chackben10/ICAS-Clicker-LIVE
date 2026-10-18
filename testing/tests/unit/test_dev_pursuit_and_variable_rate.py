@@ -160,3 +160,93 @@ def test_release_path_never_requests_a_rate_change():
     service._armed = True
     service._update_analysis_rate(100.0, True)
     assert requested == []
+
+
+def _identity_run(frames):
+    return run_scenario(scenario(
+        'identity', frames, initial_pose=pose_framing(frames[0], occupancy=.78),
+        motion_easing_enabled=True, tracking_refinements_enabled=True,
+    ))
+
+
+def test_hidden_speaker_is_not_replaced_by_a_child_running_through():
+    # Live 2026-10-18 21:38:16: the speaker stepped behind the podium, a girl
+    # ran through her spot, and the lock (PTZ gate and an Audience
+    # replacement) adopted the girl. Dev must hold, then take the speaker back.
+    speaker = person('speaker', x=.50)
+    child = person('child', pose='crouching', x=.62)
+    hidden = speaker.moved(seen_by_ptz=False, seen_by_audience=False)
+    frames = [[speaker]] * 12
+    frames += [[hidden, child.moved(x=.62 - .03 * j)] for j in range(8)]
+    frames += [[hidden, child.moved(x=.38 - .03 * j)] for j in range(8)]
+    frames += [[speaker, child.moved(x=.14)]] * 12
+    recording = _identity_run(frames)
+    pans = [step.pan for step in recording.steps]
+    assert max(pans) - min(pans) <= 20
+    assert recording.final.tracking_source == 'ptz'
+    assert recording.final.target_ids == ('ptz:1',)
+
+
+def test_passer_by_crossing_in_front_does_not_take_the_lock():
+    # Live 21:41:37: a woman walked in front of the speaker, Vision handed
+    # her the speaker's ID, and the camera followed her to the pews.
+    speaker = person('speaker', x=.50)
+    walker = person('walker', x=.62)
+    frames = [[speaker]] * 12
+    frames += [[speaker, walker.moved(x=.62 - .02 * j)] for j in range(20)]
+    frames += [[speaker]] * 12
+    recording = _identity_run(frames)
+    pans = [step.pan for step in recording.steps]
+    assert max(pans) - min(pans) <= 20
+    assert recording.final.target_ids == ('ptz:1',)
+
+
+def test_fast_analysis_also_raises_the_ptz_frame_pass_through():
+    # Live 2026-10-18: the PTZ source gated frames to preview_fps 12; with a
+    # 30 fps camera that passes every third frame (10/s) and the 12/s
+    # analysis ran at ~8/s. Fast analysis must raise the pass-through.
+    from types import SimpleNamespace
+    from production_hub.core.config.models import VideoConfig
+    from production_hub.video.service import VideoService
+
+    video = VideoService.__new__(VideoService)
+    video.config = VideoConfig()
+    camera = SimpleNamespace(publish_fps=video.config.preview_fps)
+    video._sources = {VideoSourceKey.PTZ: camera}
+    video.set_publish_rate(VideoSourceKey.PTZ, 20.0)
+    assert camera.publish_fps == 20.0
+    video.set_publish_rate(VideoSourceKey.PTZ, None)
+    assert camera.publish_fps == video.config.preview_fps
+
+    service = _service()
+    calls = []
+    service.video.tracking.set_analysis_rate = lambda source, fps: None
+    service.video.set_publish_rate = lambda source, fps: calls.append(fps)
+    service._armed = True
+    service._update_analysis_rate(100.0, True)
+    assert calls[-1] == 20.0
+    service._update_analysis_rate(102.0, False)
+    assert calls[-1] is None
+
+
+def test_dev_single_subject_framing_leaves_room_and_release_is_unchanged():
+    # Live 2026-10-18: 84% podium occupancy pinned the zoom at telephoto,
+    # cut heads at the top edge and lost the speaker on any sidestep.
+    from production_hub.tracking.ptz_automation import _dev_framing
+
+    release = PtzAutomationConfig()
+    dev = _dev_framing(release)
+    assert dev.podium_subject_frame_height <= .70 < release.podium_subject_frame_height
+    assert dev.subject_maximum_occupancy <= .74 < release.subject_maximum_occupancy
+    assert dev.group_frame_height == release.group_frame_height  # groups untouched
+
+    speaker = [person('speaker', x=.50)]
+    heights = {}
+    for refined in (False, True):
+        recording = run_scenario(scenario(
+            'still', [speaker] * 60, initial_pose=pose_framing(speaker, occupancy=.83),
+            motion_easing_enabled=refined, tracking_refinements_enabled=refined,
+        ))
+        heights[refined] = recording.final.ptz_detections[0][3]
+    assert heights[True] < heights[False]
+    assert heights[True] <= .80

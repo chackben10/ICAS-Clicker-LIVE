@@ -1,6 +1,6 @@
 # PTZ tracking: state of the work (handoff for Claude and Codex)
 
-Last updated 2026-10-11 (evening) by Claude. Read this before touching PTZ tracking.
+Last updated 2026-10-18 by Claude. Read this before touching PTZ tracking.
 
 ## Repository layout (decided by the user)
 
@@ -208,6 +208,31 @@ Next steps:
 5. If live testing goes badly, revert on `dev`. The Codex version the user
    live-tested is commit `1b66138`.
 
+## 2026-10-18 live test on `dev` and fixes
+
+Recording `recordings/20261018-143807-556804` plus telemetry
+`ptz-telemetry-20261018-live.jsonl`; annotated video
+`testing/benchmarks/outputs/ptz-debug-20261018-143807.mp4` (git-ignored).
+
+| # | Live failure | Root cause | Fix (Dev only) |
+|---|---|---|---|
+| A | Followed a girl in red after the speaker stepped behind the podium (21:38:16-31); followed a boy (21:40:35, 21:41:59) | The PTZ re-match gate for one lock spans 0.55 of the reference frame with size barely weighted, so the next person seen became "her". The Audience side also adopted the girl's box as a blind-time replacement, then **promoted it to verified** when the PTZ saw anyone compatible (offset jumped from (-0.01,+0.03) to (-0.07,-0.05)). My 10-11 "trust fresh Audience" change then followed it unbounded. | `SubjectTargetLock.strict_identity` (set from `tracking_refinements_enabled`): a new PTZ detector ID needs a speed-limited position gate, a 0.65-1.55x height ratio, matching horizontal motion, 3 consecutive confirmations (plain ID renewals at the same spot excepted), and agreement within 0.06 with a **verified** Audience witness. With no witness it must be within 0.15 of where the PTZ last saw them. Blind-time Audience replacements need the person's Audience height and position. Verification requires offset continuity (≤0.05). The handoff's unbounded follow requires `verified_audience_matches`. |
+| B | A passer-by crossed in front, Vision handed her the speaker's ID, then the camera adopted a man in the pews (21:41:37-43) | Same-ID matches skip every gate. | Crossing detection (single lock only): another detection overlapping, or the box swelling ≥1.35x with someone nearby, starts a crossing. Until 0.8 s after it ends, IDs are ignored and only a detection near the pre-crossing motion path is accepted. |
+| C | Analysis ran at ~8/s, not 12 | The PTZ source gates frames to `preview_fps` 12. A 30 fps camera then passes every third frame (10/s). | `VideoService.set_publish_rate`; automation raises the PTZ pass-through to 20/s while fast. The NDI receiver re-reads the rate per frame. |
+| D | Podium shot too tight: zoom pinned at max, head at the top edge, lost on any sidestep (21:38:17, 21:39:47, 21:40:15, 21:40:25) | 74-88% occupancy (84% podium) on a lectern-hidden upper body | `_dev_framing`: single-subject band 60-74%, podium 70%, off-podium 76%. Groups unchanged; the profile is untouched. |
+| E | 107 pan reversals while the speaker stood near centre, 115 of them tiny steps (dithering) | Gesture, phone and lectern box jitter exceeds the ±0.05 centring band | Calm hold: smoothed error, start correcting at 0.08, settle at 0.03. Released immediately by a smoothed walking speed. Applies only to offsets under 0.25. |
+
+Verification:
+
+- `testing/tools/ptz_debug/replay_lock.py` replays the recorded detections and poses through the lock with the live calibration. With `--strict` it keeps the speaker, refuses the girl, the passer-by and the man in the pews, and re-acquires the speaker at the podium. Without `--strict` it reproduces the live failures.
+- New harness tests: hidden speaker plus a child running through; a passer-by crossing in front; pass-through rate; Dev framing margin.
+- Stage matrix: 116 at 8/s before the calm hold, 114 after. The calm hold's benefit can't be shown in the simulator (its boxes don't jitter), so judge it live.
+- Fast suite: 526 passed. Golden (release path): unchanged.
+
+Not yet verified live: everything in this table.
+
+Note: the production app wrote `recording_fps: 30` back into the shared profile (it held the old value in memory).
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.
@@ -221,6 +246,11 @@ Next steps:
 - `stage_rate.py adaptive COUNTS OUT.json`: matrix at 12/s ticks with PTZ
   detections refreshed at the automation's requested rate.
 - `vision_cost.py PTZ_VIDEO [FRAMES]`: CPU cost per analysis.
+- `onscreen.py TELEMETRY START END`: per-run on-screen metrics. Its LOST
+  detection uses continuity tracking and can be fooled by camera swings;
+  confirm with the video.
+- `replay_lock.py TELEMETRY ARM END [--strict] [--every N]`: replay recorded
+  detections through `SubjectTargetLock` to check identity changes.
 
 Run tests with main's venv: `/Users/icas/Github/ICAS-Clicker-LIVE/testing/.venv/bin/python -m pytest`
 (dev has no venv). The stage tools use the framework Python with
