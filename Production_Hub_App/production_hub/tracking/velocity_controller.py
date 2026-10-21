@@ -36,16 +36,34 @@ _CALM_TIME_CONSTANT = 0.30
 _CALM_START_X = 0.08
 _CALM_STOP = 0.03
 _CALM_LIMIT = 0.25
-_FILTER_ALPHA_X = 0.35
-_FILTER_BETA_X = 0.06
-_FILTER_ALPHA_Y = 0.25
-_FILTER_BETA_Y = 0.03
 _ZOOM_TIME_CONSTANT = 0.8
 _ZOOM_START = 110
 _ZOOM_STOP = 30
+_OVERFULL_HEIGHT = 0.92
+_OVERFULL_CLIPPED_HEIGHT = 0.84
+_OVERFULL_TIME_CONSTANT = 0.3
 _EDGE_TIME_CONSTANT = 0.25
 _EDGE_HORIZON = 0.30
 _EDGE_OUTWARD_SPEED = 0.10
+# Measured picture-speed correction. Live (2026-10-18) the tilt ran about
+# twice the speed the model promised at zoom 2600-3000 -- the speed table and
+# the calibrated frame size both disagree with the camera there -- so every
+# correction overshot by 0.3-0.7 of the frame and the head bounced between
+# the top edge and the lower third every 2-3 s. The controller compares how
+# far the picture really moved with how far its own commands said it would
+# and scales later commands by the ratio.
+_COMPENSATE_FRAME_AGE = True
+_RATE_WINDOW = 0.4
+_RATE_DELAY = 0.25
+_RATE_MINIMUM_TRAVEL = 0.02
+_RATE_MEMORY = 0.9
+_RATE_EVIDENCE = 0.02
+_RATE_NEUTRAL = 0.02
+# The model was measured on this camera; live it has only ever run faster.
+# Believing it slower would strengthen every command -- the overshoot this
+# exists to stop -- so the correction never goes below the model.
+_RATE_MINIMUM = 1.0
+_RATE_MAXIMUM = 4.0
 _OSCILLATION_SPEED = 0.10
 _MINIMUM_GAIN = 0.25
 _REDETECTION_JUMP = 0.25
@@ -108,12 +126,15 @@ class SmoothPtzVelocityController:
         self._last_target_x = 0.0
         self._last_target_y = 0.0
         self._pose_history: list[tuple[float, float, float]] = []
-        # Alpha-beta filtered subject position (stage units), speed (units/s)
-        # and the observation time they refer to, per axis.
-        self._filter_x: tuple[float, float, float] | None = None
-        self._filter_y: tuple[float, float, float] | None = None
+        # Real picture speed / modelled picture speed per axis, learned from
+        # the camera's reported position. Kept across re-arms: it belongs to
+        # the camera, not the subject.
+        self._rate_gain = [1.0, 1.0]
+        self._rate_fit = [[0.0, 0.0], [0.0, 0.0]]
+        self._rate_checked_at = -1e9
         self._zoom_request: float | None = None
         self._zooming = False
+        self._overfull_height: float | None = None
         self._edge_speed = (0.0, 0.0)
         # Consecutive same-direction motion readings per axis.
         self._streak_x = 0
@@ -151,10 +172,9 @@ class SmoothPtzVelocityController:
         self._last_target_x = 0.0
         self._last_target_y = 0.0
         self._pose_history = []
-        self._filter_x = None
-        self._filter_y = None
         self._zoom_request = None
         self._zooming = False
+        self._overfull_height = None
         self._streak_x = 0
         self._streak_y = 0
         self._calm_x = 0.0
@@ -382,13 +402,14 @@ class SmoothPtzVelocityController:
         zoom = actual.zoom
         escaping = False
         self._aim_history.append((now, self._aim_x, self._aim_y))
-        self._aim_history = [item for item in self._aim_history if item[0] >= now - 1.0]
+        self._aim_history = [item for item in self._aim_history if item[0] >= now - 2.0]
         self._pose_history.append((now, float(actual.pan), float(actual.tilt)))
         self._pose_history = [item for item in self._pose_history if item[0] >= now - 2.0]
         pan_span, tilt_span = frame_spans or (
             speed_model.frame_units("pan", zoom),
             speed_model.frame_units("tilt", zoom),
         )
+        self._calibrate_rates(now, pan_span, tilt_span)
         # When the analysed frame was captured; older pipelines without a
         # stamp fall back to the typical live delay.
         observed = (
@@ -401,6 +422,15 @@ class SmoothPtzVelocityController:
             center_x, center_y = live_bounds.center
             x_error = center_x - 0.50
             y_error = center_y - 0.48
+            # The box is from a frame ~0.3 s old; the camera has moved since.
+            # Where a still subject sits in the picture *now* (+x right,
+            # +y down). The urgent rules below act on this, not on the old
+            # frame: live, a head seen at the top edge kept forcing the tilt
+            # after the camera had already passed it, and the overshoot then
+            # tripped the step-down rule the other way.
+            pan_then, tilt_then = self._pose_at(observed, actual)
+            moved_x = (actual.pan - pan_then) / max(1.0, pan_span)
+            moved_y = (tilt_then - actual.tilt) / max(1.0, tilt_span)
             # A box cut off by the frame edge is incomplete: its centre sits
             # inside the frame while the person is further out than it shows.
             # A group wider than the frame touches both edges; its centre is
@@ -410,56 +440,70 @@ class SmoothPtzVelocityController:
             # For a group, a clipped member means the shot is too tight, not
             # that the group moved: forcing a hard pan toward whichever side
             # clipped just clips the other side next -- a smaller whip pan.
-            # Groups rely on escape widening instead.
+            # Groups rely on escape widening instead. Ground the camera has
+            # already covered toward them since the frame counts against it.
             if not group_tracking:
                 if clipped_left and not clipped_right and x_error < 0:
-                    x_error = min(x_error, -0.45)
+                    x_error = min(x_error, -0.45 + max(0.0, moved_x))
                 if clipped_right and not clipped_left and x_error > 0:
-                    x_error = max(x_error, 0.45)
+                    x_error = max(x_error, 0.45 - max(0.0, -moved_x))
             if (
-                live_bounds.y > 0.45
+                live_bounds.y + moved_y > 0.45
                 and live_bounds.y + live_bounds.height >= 1.0 - _IMAGE_EDGE
             ):
                 # Head in the lower half and body off the bottom: the person
                 # stepped down or crouched, so tilt must go with them.
-                y_error = max(y_error, 0.40)
-            forced_x = x_error != center_x - 0.50
+                y_error = max(y_error, 0.40 - max(0.0, -moved_y))
             forced_y = y_error != center_y - 0.48
-            # Track the subject in stage coordinates (motor units, with the
-            # camera's own motion removed) through an alpha-beta filter: one
-            # wobbling Vision box -- a gesture, a phone, a lectern hiding more
-            # of the body -- barely moves the estimate, a real walk does.
-            # Live, feeding raw boxes to the controller made the picture
-            # reverse ~12 (pan) and ~29 (tilt) times a minute.
-            if observed != self._last_observed_at:
-                pan_then, tilt_then = self._pose_at(observed, actual)
-                stage_x = -pan_then + (center_x - 0.50) * pan_span
-                stage_y = tilt_then + (center_y - 0.48) * tilt_span
-                self._filter_x = _alpha_beta(
-                    self._filter_x, stage_x, observed, pan_span,
-                    _FILTER_ALPHA_X, _FILTER_BETA_X,
-                )
-                self._filter_y = _alpha_beta(
-                    self._filter_y, stage_y, observed, tilt_span,
-                    _FILTER_ALPHA_Y, _FILTER_BETA_Y,
-                )
-                self._last_observed_at = observed
+            previous_at = self._last_observed_at
+            if self._last_live_center is None or previous_at is None:
                 self._last_live_center = (center_x, center_y)
-            position_x, speed_x, stamp_x = self._filter_x
-            position_y, speed_y, stamp_y = self._filter_y
-            ahead_seconds = max(0.0, now - stamp_x)
-            filtered_x = (position_x + speed_x * ahead_seconds + actual.pan) / max(1.0, pan_span)
-            filtered_y = (position_y + speed_y * max(0.0, now - stamp_y) - actual.tilt) / max(1.0, tilt_span)
-            self._world_vx = speed_x / max(1.0, pan_span)
-            self._world_vy = speed_y / max(1.0, tilt_span)
-            # Urgent raw rules (clipped at an edge, stepping down) win.
-            x_error = x_error if forced_x else filtered_x
-            y_error = y_error if forced_y else filtered_y
-            # The filter already predicted to now; only the command delay
-            # remains for the pursuit's look-ahead.
-            lookahead = _COMMAND_DELAY
-            self._streak_x = 2 if abs(self._world_vx) > _WALK_THRESHOLD else 0
-            self._streak_y = 2 if abs(self._world_vy) > _WALK_THRESHOLD else 0
+                self._last_observed_at = observed
+            elif (
+                abs(center_x - self._last_live_center[0]) > _REDETECTION_JUMP
+                or abs(center_y - self._last_live_center[1]) > _REDETECTION_JUMP
+            ):
+                # A box that teleports a quarter frame between two analyses
+                # is a re-detection or identity glitch, not a walk; using it
+                # as speed would fling the camera. Re-baseline instead.
+                self._last_live_center = (center_x, center_y)
+                self._last_observed_at = observed
+                self._world_vx *= 0.5
+                self._world_vy *= 0.5
+            elif observed - previous_at > 0.02:
+                # Velocity between two real detections, with the camera's own
+                # motion over that same window added back: the subject's
+                # motion as a still camera would have seen it.
+                span = observed - previous_at
+                image_vx = (center_x - self._last_live_center[0]) / span
+                image_vy = (center_y - self._last_live_center[1]) / span
+                # How far the camera really moved between the two frames,
+                # from its reported position -- not from the speed model,
+                # whose error would otherwise be mistaken for the subject
+                # moving and fed straight back as a limit cycle.
+                camera_x, camera_y = self._camera_motion(
+                    previous_at, observed, pan_span, tilt_span,
+                )
+                world_vx = max(-_MAXIMUM_SUBJECT_SPEED, min(_MAXIMUM_SUBJECT_SPEED, image_vx + camera_x))
+                world_vy = max(-_MAXIMUM_SUBJECT_SPEED, min(_MAXIMUM_SUBJECT_SPEED, image_vy + camera_y))
+                self._streak_x = _motion_streak(self._streak_x, world_vx)
+                self._streak_y = _motion_streak(self._streak_y, world_vy)
+                blend = 1.0 - math.exp(-span / _VELOCITY_TIME_CONSTANT)
+                self._world_vx += (world_vx - self._world_vx) * blend
+                self._world_vy += (world_vy - self._world_vy) * blend
+                self._last_live_center = (center_x, center_y)
+                self._last_observed_at = observed
+            if _COMPENSATE_FRAME_AGE and not forced_y and abs(self._streak_y) < 4:
+                # Tilt on where the head is now, not where the ~0.3 s old
+                # frame shows it: add the camera's measured tilt since that
+                # frame. Without this every tilt correction ran a frame's age
+                # past the target -- at the camera's real, faster-than-
+                # modelled tilt a 0.3-0.7 frame overshoot that the next stale
+                # frame corrected the other way (live, 10-18). Vertically a
+                # person is near enough still for this to be the whole
+                # story; horizontally a slow walk is not, and the pursuit's
+                # look-ahead already handles pan.
+                y_error += moved_y
             # Widen rather than lose someone: a person still heading out past
             # the comfortable band is moving faster than a tight shot can
             # follow, so open the frame until they are safely inside it.
@@ -500,7 +544,10 @@ class SmoothPtzVelocityController:
             # One reading cannot tell a re-frame from the start of a walk;
             # match the subject's speed once two agree.
             trusted_vx = self._world_vx * min(1.0, abs(self._streak_x) / 2.0)
-            trusted_vy = self._world_vy * min(1.0, abs(self._streak_y) / 2.0)
+            # Vertically, people stand, sit, or step down (its own rule
+            # above); box jitter is what moves the most. A vertical move
+            # counts only after four consistent readings.
+            trusted_vy = self._world_vy * min(1.0, max(0.0, abs(self._streak_y) - 2.0) / 2.0)
             # Calm hold. Live, a speaker standing near centre made the camera
             # reverse every ~2.4 s by tiny steps: gestures, a phone, a lectern
             # hiding more or less of the body all move the box centre more
@@ -512,7 +559,7 @@ class SmoothPtzVelocityController:
             # The smoothed subject speed builds up on a real walk while
             # gesture jitter averages out, so it releases the hold promptly.
             walking_now = max(
-                abs(trusted_vx), abs(trusted_vy), abs(self._world_vx), abs(self._world_vy),
+                abs(trusted_vx), abs(trusted_vy), abs(self._world_vx),
             ) > 2.5 * _WALK_THRESHOLD
             self._settled_x = _calm_state(self._settled_x, self._calm_x, walking_now, _CALM_START_X, _CALM_STOP)
             self._settled_y = _calm_state(
@@ -537,7 +584,7 @@ class SmoothPtzVelocityController:
             # (someone standing back up, a tall subject) is cut off however
             # small the centre error, so it bypasses the band -- and acts on
             # where a rising head will be by the time the camera responds.
-            head_top = live_bounds.y + min(0.0, self._world_vy - self._aim_y) * lookahead
+            head_top = live_bounds.y + moved_y + min(0.0, self._world_vy - self._aim_y) * _COMMAND_DELAY
             if head_top < _HEADROOM_TRIGGER:
                 target_y = min(
                     target_y,
@@ -550,8 +597,6 @@ class SmoothPtzVelocityController:
             self._last_live_center = None
             self._last_live_edges = None
             self._last_observed_at = None
-            self._filter_x = None
-            self._filter_y = None
             self._world_vx = 0.0
             self._world_vy = 0.0
             pan_error = desired.pan - actual.pan
@@ -576,13 +621,16 @@ class SmoothPtzVelocityController:
         target_y = max(-_PURSUIT_MAX_TILT, min(_PURSUIT_MAX_TILT, target_y))
         self._aim_x = _ramp(self._aim_x, target_x, elapsed)
         self._aim_y = _ramp(self._aim_y, target_y, elapsed)
-        # Aim right is a positive AW pan offset; aim down is a negative tilt one.
-        self._pan_delta = speed_model.offset_for_picture_speed("pan", self._aim_x, zoom)
-        self._tilt_delta = speed_model.offset_for_picture_speed("tilt", -self._aim_y, zoom)
+        # Aim right is a positive AW pan offset; aim down is a negative tilt
+        # one. Divide by the measured correction so the picture really moves
+        # at the aim speed.
+        gain_pan, gain_tilt = self._rate_gain
+        self._pan_delta = speed_model.offset_for_picture_speed("pan", self._aim_x / gain_pan, zoom)
+        self._tilt_delta = speed_model.offset_for_picture_speed("tilt", -self._aim_y / gain_tilt, zoom)
         # Report what the camera will actually do after integer rounding, so
         # the next lookup of the aim matches the picture that results.
-        self._aim_x = speed_model.picture_speed("pan", round(self._pan_delta), zoom)
-        self._aim_y = -speed_model.picture_speed("tilt", round(self._tilt_delta), zoom)
+        self._aim_x = gain_pan * speed_model.picture_speed("pan", round(self._pan_delta), zoom)
+        self._aim_y = -gain_tilt * speed_model.picture_speed("tilt", round(self._tilt_delta), zoom)
 
         # Calm zoom: the requested zoom follows box heights, which wobble;
         # live the lens was moving 64% of the time. Smooth the request, start
@@ -599,9 +647,44 @@ class SmoothPtzVelocityController:
         # A lost person widens at once; a group only when the smoothed
         # request is clearly wider (a noisy box below the current zoom used
         # to trigger the fast group widening over and over).
+        # Too tight is not a wobble: a box that fills the frame top to bottom
+        # cannot show how much taller the person really is (Sunday 10-18,
+        # run N: the calm path sat at full zoom for 12 s on someone 1.3
+        # frames tall). Widen at once.
+        # Smoothed, so one jittery box is not a reason to zoom. A box cut by
+        # the frame under-reads how tall the person is; a waist-up shot runs
+        # off the bottom too, so the clipped trigger sits above the framing
+        # band (0.60-0.74), not at it.
+        if live_bounds is None:
+            self._overfull_height = None
+        else:
+            height_blend = 1.0 - math.exp(-elapsed / _OVERFULL_TIME_CONSTANT)
+            previous_height = self._overfull_height
+            self._overfull_height = (
+                live_bounds.height if previous_height is None
+                else previous_height + (live_bounds.height - previous_height) * height_blend
+            )
+        overfull = (
+            live_bounds is not None
+            and not group_tracking
+            and desired.zoom < actual.zoom
+            and (
+                self._overfull_height >= _OVERFULL_HEIGHT
+                or (
+                    self._overfull_height >= _OVERFULL_CLIPPED_HEIGHT
+                    and (
+                        live_bounds.y <= _IMAGE_EDGE
+                        or live_bounds.y + live_bounds.height >= 1.0 - _IMAGE_EDGE
+                    )
+                )
+            )
+        )
+        if overfull:
+            self._zoom_request = float(min(desired.zoom, self._zoom_request))
         urgent_widen = (
             (live_bounds is None and desired.zoom < actual.zoom)
             or (group_tracking and zoom_gap < -_ZOOM_START)
+            or overfull
         )
         if self._zooming:
             self._zooming = abs(zoom_gap) > _ZOOM_STOP
@@ -613,7 +696,7 @@ class SmoothPtzVelocityController:
         )
         target_zoom = self._zoom_target(
             actual,
-            desired if live_bounds is None and urgent_widen else calm_desired,
+            desired if (live_bounds is None and urgent_widen) or overfull else calm_desired,
             config, now, urgent_widen=urgent_widen,
         )
         if live_bounds is None and target_zoom > 0:
@@ -714,6 +797,55 @@ class SmoothPtzVelocityController:
             (tilt1 - tilt0) / span / max(1.0, tilt_span),
         )
 
+    def _calibrate_rates(self, now: float, pan_span: float, tilt_span: float) -> None:
+        """Learn real / commanded picture speed from the reported position.
+
+        Every ~0.2 s, the distance the picture really moved over the last
+        0.4 s is paired with the distance the commands (shifted by the motor
+        and position-report delay) said it would move, and the ratio is a
+        running least-squares fit through the origin. Short windows count
+        every correction, including the quick back-and-forth of a limit
+        cycle -- exactly when the error matters -- and the fit averages out
+        the camera reporting its position only a few times a second.
+        """
+
+        if now - self._rate_checked_at < _RATE_WINDOW / 2.0:
+            return
+        history = self._pose_history
+        start = now - _RATE_WINDOW
+        if not history or history[0][0] > start or not self._aim_history:
+            return
+        if self._aim_history[0][0] > start - _RATE_DELAY:
+            return
+        self._rate_checked_at = now
+        measured = self._camera_motion(start, now, pan_span, tilt_span)
+        steps = 8
+        aims = [
+            self._aim_at(start - _RATE_DELAY + _RATE_WINDOW * (k + 0.5) / steps)
+            for k in range(steps)
+        ]
+        for axis in (0, 1):
+            values = [aim[axis] for aim in aims]
+            commanded = sum(values) * _RATE_WINDOW / steps
+            # Only a one-way command says anything about the rate; a window
+            # that reversed mixes two motions the motor delay smears
+            # together. (Commands that are still ramping read slightly slow,
+            # which errs on the safe side.)
+            if abs(commanded) < _RATE_MINIMUM_TRAVEL or any(
+                value * commanded < 0.0 and abs(value) > _RATE_NEUTRAL for value in values
+            ):
+                continue
+            moved = measured[axis] * _RATE_WINDOW
+            fit = self._rate_fit[axis]
+            fit[0] = fit[0] * _RATE_MEMORY + moved * commanded
+            fit[1] = fit[1] * _RATE_MEMORY + commanded * commanded
+            ratio = fit[0] / max(1e-9, fit[1])
+            # The fit is relative to commands already divided by the gain.
+            if fit[1] >= _RATE_EVIDENCE:
+                gain = self._rate_gain[axis] * ratio
+                self._rate_gain[axis] = max(_RATE_MINIMUM, min(_RATE_MAXIMUM, gain))
+                fit[0] = fit[1] = 0.0
+
     def _mean_aim(self, start: float, end: float) -> tuple[float, float]:
         samples = [self._aim_at(start + (end - start) * k / 4.0) for k in range(5)]
         return (
@@ -775,34 +907,6 @@ def _pursuit_axis(
     # full authority by twice the band.
     centring = _PURSUIT_GAIN * predicted * _smoothstep((abs(predicted) - hold) / hold)
     return world_speed * walking + centring
-
-
-def _alpha_beta(
-    state: tuple[float, float, float] | None,
-    measured: float,
-    stamp: float,
-    span: float,
-    alpha: float,
-    beta: float,
-) -> tuple[float, float, float]:
-    """One alpha-beta update; a quarter-frame jump re-baselines the track."""
-
-    if state is None:
-        return measured, 0.0, stamp
-    position, speed, previous = state
-    elapsed = stamp - previous
-    if elapsed <= 0.0:
-        return state
-    predicted = position + speed * elapsed
-    residual = measured - predicted
-    if abs(residual) > _REDETECTION_JUMP * span:
-        # A re-detection or identity glitch, not a walk.
-        return measured, speed * 0.5, stamp
-    position = predicted + alpha * residual
-    speed += beta * residual / elapsed
-    limit = _MAXIMUM_SUBJECT_SPEED * span
-    speed = max(-limit, min(limit, speed))
-    return position, speed, stamp
 
 
 def _calm_state(settled: bool, error: float, walking: bool, start: float, stop: float) -> bool:

@@ -40,6 +40,9 @@ def main(argv):
     path, arm, end = argv[:3]
     strict = "--strict" in argv
     every = int(argv[argv.index("--every") + 1]) if "--every" in argv else 1
+    json_out = argv[argv.index("--json") + 1] if "--json" in argv else None
+    quiet = "--quiet" in argv
+    records = []
     geometry = PtzGeometryModel.load_active(Path.home() / "Library/Application Support/Production Hub")
     reloc = locked_relocalization()
     lock = SubjectTargetLock()
@@ -66,7 +69,21 @@ def main(argv):
                              PtzMotorPose(pose["pan"], pose["tilt"], pose["zoom"]),
                              minimum_age_frames=2, now=now)
         count += 1
-        if count % every:
+        if json_out:
+            claimed = []
+            for item in lock._locks:
+                hit = next((s for s in result.ptz.subjects if s.track_id == item.lock_id), None)
+                if hit is not None:
+                    raw = next((s for s in ptz.subjects if s.bounds == hit.bounds), None)
+                    ref = geometry.ptz_rect_to_reference(hit.bounds, PtzMotorPose(pose["pan"], pose["tilt"], pose["zoom"]))
+                    claimed.append({"lock": item.lock_id, "track": raw.track_id if raw else None,
+                                    "ref": ref.center, "h": ref.height, "img": [hit.bounds.x, hit.bounds.width]})
+            records.append({"t": row["wall_utc"][11:23], "claimed": claimed,
+                            "aud": result.audience_matches, "verified": result.verified_audience_matches,
+                            "crossing": any(now < getattr(item, "crossing_until", 0) for item in lock._locks),
+                            "seen": len(row["tracking"]["ptz"]["subjects"]), "locks": lock.lock_count,
+                            "live_source": a.get("trackingSource")})
+        if quiet or count % every:
             continue
         claimed = ", ".join(f"#{s.track_id} x{s.bounds.x:.2f}-{s.bounds.x + s.bounds.width:.2f} h{s.bounds.height:.2f}"
                             for s in result.ptz.subjects) or "-"
@@ -74,6 +91,12 @@ def main(argv):
         crossing = any(now < getattr(item, "crossing_until", 0) for item in lock._locks)
         print(f"{t[3:]} claims [{claimed}] aud={result.audience_matches}/v{result.verified_audience_matches}"
               f"{' CROSSING' if crossing else ''} | seen {seen} | live src {a.get('trackingSource')}")
+    _finish(records, json_out)
+
+
+def _finish(records, json_out):
+    if json_out:
+        json.dump(records, open(json_out, "w"))
 
 
 if __name__ == "__main__":

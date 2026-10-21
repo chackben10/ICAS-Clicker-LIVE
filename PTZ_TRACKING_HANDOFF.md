@@ -1,6 +1,6 @@
 # PTZ tracking: state of the work (handoff for Claude and Codex)
 
-Last updated 2026-10-18 by Claude. Read this before touching PTZ tracking.
+Last updated 2026-10-20 by Claude. Read this before touching PTZ tracking.
 
 ## Repository layout (decided by the user)
 
@@ -276,6 +276,103 @@ Tests:
 - Three older tests updated to the intended behaviour: brisk walks run Dev at its real 12/s; the small-correction test allows the calm hold's start delay; the regroup width allows the 80% group target.
 - Fast suite: 531 passed.
 
+## 2026-10-20: the two Sundays, re-run closed loop
+
+Question from the user: does the new system hold up on the recordings from
+the past two Sundays (10-11 runs A-F, 10-18 runs G-O)?
+
+Method (`sunday_closed_loop.py`):
+- The Audience camera never moves, so its detections record where everyone
+  really was. `extract` finds the speaker with the strict lock and writes
+  the paths; `run` re-plays them through the tracking under test.
+- The camera is simulated (AW-HE120 rates, 0.15 s motor delay, 0.25 s video
+  delay, live-like box jitter). `--rate-error P,T` makes it faster than the
+  speed model (default 1.5,2.5); `--seed`, `--jitter`, `--trace` and
+  `--set=module.CONSTANT=value` (ablations) exist.
+- Open-loop replays (`replay_lock.py`) are only fair until a version aims
+  the camera differently; this closed loop doesn't have that limit.
+- Metrics: speaker in frame; **well framed** (in frame, head not cut,
+  30-100% of frame height); time framing someone else; longest loss;
+  reversals of pan/tilt (all, >=0.5% and >=2% of the frame each way); zoom
+  busy. Three seeds; single-speaker runs; time-weighted.
+- "In frame" alone rewards going wide: aa51f05 "kept" run L by zooming to
+  1365 with the speaker 5% of the frame. Judge on well framed.
+
+What it found:
+1. **The live "hurts to watch" was a tilt limit cycle.** Live run O
+   (aa51f05): the tilt swung ~2000 units every 2-3 s and the head went from
+   the top edge to 77% down the frame. The camera tilted ~1.5 frames/s where
+   the pursuit meant <=0.8: the speed table and the calibrated frame size
+   are both off at zoom 2600-3000. Stale frames (~0.3 s) and the urgent
+   headroom / step-down rules acting on them kept it going. Live visible
+   (>=2% of frame) reversals: pan 9.5/min, tilt 23/min.
+2. **The 10-18 smoothing commit (2b435e6) lost the speaker**: in frame 82%
+   vs 94% for aa51f05. The cause was its alpha-beta filter's lag (filter
+   off: 99.9% but 106 pan reversals/min). Adaptive versions traded
+   following against small wobble at every setting, so it was removed.
+3. The calm zoom sat at full telephoto for 12 s on a speaker taller than
+   the frame (run N): a box can't be taller than the frame, so it
+   under-reads.
+
+Changes (Dev only, `velocity_controller.py`):
+- aa51f05's motion estimate is back (raw box, camera motion from the
+  reported pose, EWMA velocity). The alpha-beta filter is gone.
+- **Measured rate correction**: a running least-squares fit of how far the
+  picture really moved against how far the commands said, over 0.4 s
+  one-way windows. Commands are divided by it. It never goes below 1.0
+  (believing the camera slower strengthens commands, which is the dangerous
+  direction) and stays across re-arms.
+- **Tilt frame-age compensation**: the tilt error, headroom and step-down
+  rules use where the head is now (camera motion since the frame added
+  back). Pan doesn't: a slow walker isn't still, and the pursuit's
+  look-ahead already covers walkers (tried both; pan compensation failed
+  the two-person walk test).
+- Vertical motion counts only after four consistent readings; box jitter
+  no longer releases the tilt's calm hold.
+- **Overfull widening**: a smoothed box height >=0.92, or >=0.84 and cut by
+  the top or bottom edge, widens at once instead of through the calm zoom.
+- Kept from 2b435e6: calm zoom, smoothed escape edges, group width 80%/66%.
+
+Results (3 seeds; rate error 1.5/2.5; single-speaker runs):
+
+| | aa51f05 | 2b435e6 | now |
+|---|---|---|---|
+| Well framed | 51.0% | 55.3% | 60.0% |
+| Speaker in frame | 93.6% | 81.7% | 86.7% |
+| Framing someone else (s/seed) | 10 | 50 | 31 |
+| Longest loss | 88 s | 22 s | 14 s |
+| Visible reversals pan/tilt per min | 2.6/1.5 | 5.4/3.9 | 3.0/1.3 |
+| Small (>=0.5%) reversals pan/tilt | 4.1/5.0 | 10.7/8.7 | 5.2/4.0 |
+| All tilt reversals/min | 37 | 13 | 10.5 |
+| Zoom busy | 71% | 42% | 48% |
+
+With a 2x/5x rate error (closer to what live tilt did), aa51f05 → now:
+visible tilt 8.9 → 3.0/min, small tilt 23 → 7/min, well framed 50 → 55%.
+
+Not as good as aa51f05: time framing someone else (31 vs 10 s/seed) and
+the speaker in frame (87 vs 94%, partly because aa51f05 escapes by going
+wide). Run N stays at ~50% well framed; its speaker grows to 1.3 frames
+tall in the extracted path, which may be an extraction artefact (no video
+for N). K is a crowd identity lottery for every version (13-97% by seed).
+
+Uncommitted lock work from the previous session, committed with this:
+- settled-newcomer re-acquisition (run K's 37 s gap);
+- angular height (box height x tilt frame units) for the height gate;
+- `_height_consistent`;
+- a per-lock witness field.
+
+Tests:
+- New tests: rate learning (2.5x camera → gain 1.8-2.6; slower camera →
+  stays 1.0); tilt frame-age compensation; overfull widening vs a calm
+  normal shot.
+- No existing test was removed or loosened. The 10-18 jitter tests
+  (still speaker, still pair) pass without the filter.
+- Fast suite: 535 passed.
+
+Not verified live: all of the above. On the next live test, watch the tilt
+on a standing speaker at zoom 2600-3000, and look for `_rate_gain` settling
+near the real ratio.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.
@@ -298,6 +395,10 @@ Tests:
   and starts per minute, speed jumps, zoom busy) from the logged poses.
 - `stage_rate.py DT COUNTS OUT [--noisy] [--model-error]`: also prints
   smoothness; use both flags to judge watchability.
+- `sunday_closed_loop.py extract|run ...`: re-run real Sunday motion
+  closed loop (see the 2026-10-20 section). The paths for runs A-O must be
+  re-extracted from the telemetry; they are not committed.
+- `replay_lock.py ... --json OUT --quiet`: machine-readable lock replay.
 
 Run tests with main's venv: `/Users/icas/Github/ICAS-Clicker-LIVE/testing/.venv/bin/python -m pytest`
 (dev has no venv). The stage tools use the framework Python with
@@ -307,5 +408,6 @@ Run tests with main's venv: `/Users/icas/Github/ICAS-Clicker-LIVE/testing/.venv/
 
 - Camera-permission lambda crash (above), offered as a separate task.
 - The record-button fix is not on main yet.
-- The fast suite (`testing/run_end_to_end.py --mode fast`) has not been run
-  on dev since the move.
+- CPU/GPU cost next to ProPresenter at 12/s has not been measured live.
+- `recording_fps: 30` is in the shared profile (the production app wrote it).
+- A look-alike crossing (two similar people swapping places) has no test.

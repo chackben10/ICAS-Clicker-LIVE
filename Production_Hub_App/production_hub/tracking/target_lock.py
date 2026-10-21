@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterable
 
 from production_hub.calibration.relocalization import RelocalizationSnapshot
+from production_hub.integrations.panasonic_awp import speed_model
 from production_hub.tracking.models import (
     NormalizedRect,
     SubjectReferenceTarget,
@@ -55,7 +56,8 @@ class _LockedSubject:
     # Strict identity (Dev): when the PTZ last saw this person, how tall they
     # were there, and whether the Audience ID was proven against the PTZ.
     ptz_seen_monotonic: float = 0.0
-    ptz_reference_height: float = 0.0
+    ptz_reference_height: float = 0.0  # angular (see _ReferenceCandidate)
+    ptz_height_samples: int = 0
     audience_verified: bool = False
     # Strict identity: someone crossing in front (overlap, or a box that
     # swells as two people merge) makes the detector ID worthless; match
@@ -73,6 +75,8 @@ class _LockedSubject:
     # offset is someone else standing nearby.
     ptz_seen_center: tuple[float, float] | None = None
     trusted_offset: tuple[float, float] | None = None
+    # This update's verified Audience observation (offset-applied), if any.
+    witness: NormalizedRect | None = None
     # Their size and last position in the Audience view under a proven ID.
     audience_reference_height: float = 0.0
     audience_seen_center: tuple[float, float] | None = None
@@ -83,6 +87,10 @@ class _LockedSubject:
 class _ReferenceCandidate:
     subject: TrackedSubject
     reference_bounds: NormalizedRect
+    # PTZ only: box height x the measured frame height at this zoom (tilt
+    # motor units). Consistent across zoom, unlike the calibration-based
+    # reference height, which is inflated ~1.6x at telephoto.
+    angular_height: float = 0.0
 
 
 class SubjectTargetLock:
@@ -126,6 +134,10 @@ class SubjectTargetLock:
         # Recent reference-space positions of every PTZ detector ID, so a
         # candidate's own motion can be compared with the locked person's.
         self._ptz_history: dict[int, tuple[float, float, float]] = {}
+        # Per detector ID: when it was first seen continuously and its recent
+        # speeds, so a newcomer who has stood calmly in shot for a while can
+        # be taken back even without an Audience witness.
+        self._ptz_steady: dict[int, tuple[float, list[float]]] = {}
 
     @property
     def initialized(self) -> bool:
@@ -137,6 +149,7 @@ class SubjectTargetLock:
 
     def reset(self) -> None:
         self._ptz_history.clear()
+        self._ptz_steady.clear()
         self._locks.clear()
         self._next_lock_id = 1
         self._formation_deadline = 0.0
@@ -185,6 +198,17 @@ class SubjectTargetLock:
 
         if self.strict_identity:
             self._detect_crossings(ptz_candidates, now)
+            for locked in self._locks:
+                observed = next(
+                    (
+                        _offset_candidate(item, locked.audience_offset_x, locked.audience_offset_y)
+                        for item in audience_candidates
+                        if locked.audience_verified
+                        and item.subject.track_id == locked.audience_track_id
+                    ),
+                    None,
+                )
+                locked.witness = observed.reference_bounds if observed is not None else None
         # Match both views against the same pre-update prediction so neither
         # camera wins simply because it happened to be processed first.
         ptz_matches = self._match(ptz_candidates, source="ptz", now=now)
@@ -221,12 +245,13 @@ class SubjectTargetLock:
                 locked.ptz_track_id = ptz_match.subject.track_id
                 locked.ptz_seen_monotonic = now
                 locked.ptz_seen_center = ptz_match.reference_bounds.center
-                height = ptz_match.reference_bounds.height
-                if now >= locked.crossing_until:
+                height = ptz_match.angular_height
+                if now >= locked.crossing_until and height > 0.0:
                     locked.ptz_reference_height = (
                         height if locked.ptz_reference_height <= 0
                         else locked.ptz_reference_height + (height - locked.ptz_reference_height) * 0.2
                     )
+                    locked.ptz_height_samples += 1
             if audience_match is not None:
                 locked.audience_track_id = audience_match.subject.track_id
                 if locked.audience_verified:
@@ -455,10 +480,43 @@ class SubjectTargetLock:
         cx, cy = candidate.reference_bounds.center
         return (cx - x) / elapsed, (cy - y) / elapsed
 
+    def _settled_newcomer(
+        self, candidate: _ReferenceCandidate, locked: _LockedSubject, now: float,
+    ) -> bool:
+        """Someone who has stood calmly in the PTZ shot for a while.
+
+        Live 2026-10-18 the speaker walked away and came back to the podium
+        under a new ID with no Audience witness, and the far-unwitnessed rule
+        refused her for 41 s. A speaker back at the lectern stands still; a
+        child running about, the case that rule exists for, does not.
+        """
+
+        since, speeds = self._ptz_steady.get(candidate.subject.track_id, (now, []))
+        if now - since < _SETTLED_SECONDS or len(speeds) < 4:
+            return False
+        if not _height_consistent(locked, candidate, _REACQUIRE_HEIGHT_RANGE[1]):
+            return False
+        ordered = sorted(speeds)
+        return ordered[len(ordered) // 2] < _SETTLED_SPEED
+
     def _remember_ptz_positions(self, candidates: list[_ReferenceCandidate], now: float) -> None:
+        present = set()
         for candidate in candidates:
+            track = candidate.subject.track_id
+            present.add(track)
             x, y = candidate.reference_bounds.center
-            self._ptz_history[candidate.subject.track_id] = (now, x, y)
+            previous = self._ptz_history.get(track)
+            since, speeds = self._ptz_steady.get(track, (now, []))
+            if previous is not None and now - previous[0] > 0.6:
+                since, speeds = now, []  # a gap breaks continuity
+            if previous is not None and 0.02 < now - previous[0] <= 0.6:
+                speeds = (speeds + [abs(x - previous[1]) / (now - previous[0])])[-24:]
+            self._ptz_steady[track] = (since, speeds)
+            self._ptz_history[track] = (now, x, y)
+        self._ptz_steady = {
+            track: value for track, value in self._ptz_steady.items()
+            if track in present or now - self._ptz_history.get(track, (0.0,))[0] <= 0.6
+        }
         self._ptz_history = {
             track: value for track, value in self._ptz_history.items() if now - value[0] <= 2.0
         }
@@ -514,7 +572,7 @@ class SubjectTargetLock:
             if witness is None and locked.ptz_seen_center is not None and math.hypot(
                 candidate.reference_bounds.center[0] - locked.ptz_seen_center[0],
                 candidate.reference_bounds.center[1] - locked.ptz_seen_center[1],
-            ) > _REACQUIRE_UNWITNESSED_DISTANCE:
+            ) > _REACQUIRE_UNWITNESSED_DISTANCE and not self._settled_newcomer(candidate, locked, now):
                 # Far from where the PTZ last saw them and nobody to vouch:
                 # wait for the person, or for the wide camera to find them.
                 locked.pending_ptz_track_id = None
@@ -582,8 +640,8 @@ class SubjectTargetLock:
             )
             swollen = (
                 nearby
-                and locked.ptz_reference_height > 0.0
-                and mine.reference_bounds.height
+                and locked.ptz_height_samples >= _HEIGHT_SAMPLES
+                and mine.angular_height
                 > locked.ptz_reference_height * _CROSSING_SWELL
             )
             if not (swollen or overlapped):
@@ -930,7 +988,11 @@ class SubjectTargetLock:
                 bounds = geometry.ptz_rect_to_reference(subject.bounds, current_pose)
             except ValueError:
                 continue
-            candidates.append(_ReferenceCandidate(subject, bounds))
+            candidates.append(_ReferenceCandidate(
+                subject, bounds,
+                angular_height=subject.bounds.height
+                * speed_model.frame_units("tilt", current_pose.zoom),
+            ))
         return candidates
 
     @staticmethod
@@ -1005,10 +1067,8 @@ def _plausible_ptz_reacquisition(
     unseen = max(0.0, now - locked.ptz_seen_monotonic)
     if distance > min(_REACQUIRE_MAXIMUM, _REACQUIRE_BASE + _REACQUIRE_SPEED * unseen):
         return False
-    if locked.ptz_reference_height > 0.0:
-        ratio = candidate.reference_bounds.height / locked.ptz_reference_height
-        if not (_REACQUIRE_HEIGHT_RANGE[0] <= ratio <= _REACQUIRE_HEIGHT_RANGE[1]):
-            return False
+    if not _height_consistent(locked, candidate, _REACQUIRE_HEIGHT_RANGE[1]):
+        return False
     return True
 
 
@@ -1032,10 +1092,8 @@ def _looks_like_id_renewal(
     cx, cy = candidate.reference_bounds.center
     if math.hypot(cx - locked.ptz_seen_center[0], cy - locked.ptz_seen_center[1]) > _RENEWAL_DISTANCE:
         return False
-    if locked.ptz_reference_height > 0.0:
-        ratio = candidate.reference_bounds.height / locked.ptz_reference_height
-        if not (_REACQUIRE_HEIGHT_RANGE[0] <= ratio <= _REACQUIRE_HEIGHT_RANGE[1]):
-            return False
+    if not _height_consistent(locked, candidate, _REACQUIRE_HEIGHT_RANGE[1]):
+        return False
     return True
 
 
@@ -1060,6 +1118,17 @@ def _plausible_audience_replacement(
         ):
             return False
     return True
+
+
+def _height_consistent(
+    locked: _LockedSubject, candidate: _ReferenceCandidate, upper: float,
+) -> bool:
+    """Angular height within range, once a few samples define the person."""
+
+    if locked.ptz_height_samples < _HEIGHT_SAMPLES or candidate.angular_height <= 0.0:
+        return True
+    ratio = candidate.angular_height / max(1e-6, locked.ptz_reference_height)
+    return _REACQUIRE_HEIGHT_RANGE[0] <= ratio <= upper
 
 
 def _offset_consistent(
@@ -1095,10 +1164,8 @@ def _plausible_after_crossing(
         _CROSSING_BASE + _CROSSING_SPEED * elapsed
     ):
         return False
-    if locked.ptz_reference_height > 0.0:
-        ratio = candidate.reference_bounds.height / locked.ptz_reference_height
-        if not (_REACQUIRE_HEIGHT_RANGE[0] <= ratio <= _CROSSING_SWELL):
-            return False
+    if not _height_consistent(locked, candidate, _CROSSING_SWELL):
+        return False
     return True
 
 
@@ -1124,6 +1191,13 @@ _REACQUIRE_UNWITNESSED_DISTANCE = 0.15
 _OFFSET_CONTINUITY = 0.05
 _RENEWAL_WINDOW = 0.35
 _RENEWAL_DISTANCE = 0.05
+_SETTLED_SECONDS = 2.0
+_SETTLED_SPEED = 0.08
+_HEIGHT_SAMPLES = 4
+# A lectern hides the lower body: the same speaker stepping out can be twice
+# as tall as the height learned at the podium (live 2026-10-18, refused for
+# 20 s). Shorter than the learned height still means someone else.
+_REACQUIRE_TALLER = 2.4
 
 
 def _best_assignment(pairs: list[tuple[float, int, int]]) -> dict[int, int]:
@@ -1300,6 +1374,7 @@ def _offset_candidate(
             bounds.width,
             bounds.height,
         ),
+        candidate.angular_height,
     )
 
 

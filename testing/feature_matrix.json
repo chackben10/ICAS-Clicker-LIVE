@@ -202,7 +202,12 @@
         "testing/tests/unit/test_ptz_prediction_and_identity.py::test_prediction_does_not_pan_a_group_for_one_members_gesture",
         "testing/tests/unit/test_ptz_prediction_and_identity.py::test_extreme_outward_motion_gets_recovery_authority_with_bounded_slew",
         "testing/tests/unit/test_ptz_prediction_and_identity.py::test_occluded_identity_returns_without_drawing_or_selecting_stale_subject",
-        "testing/tests/unit/test_ptz_prediction_and_identity.py::test_partial_box_before_occlusion_keeps_identity_when_full_body_returns"
+        "testing/tests/unit/test_ptz_prediction_and_identity.py::test_partial_box_before_occlusion_keeps_identity_when_full_body_returns",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_still_speaker_with_jittery_boxes_does_not_dither",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_tilt_learns_a_camera_faster_than_its_speed_model",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_rate_learning_never_assumes_a_slower_camera",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_tilt_correction_counts_camera_motion_since_the_frame",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_speaker_filling_the_frame_widens_at_once_but_a_normal_shot_stays_calm"
       ],
       "features": [
         "propresenter",

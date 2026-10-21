@@ -312,3 +312,93 @@ def test_still_pair_with_jittery_boxes_does_not_pump_the_zoom(seed):
     zooms = [s.zoom for s in settled]
     assert _reversals(zooms) <= 1
     assert sum(1 for a, b in zip(zooms, zooms[1:]) if a != b) <= len(zooms) * .15
+
+
+def _tilt_loop(true_rate_ratio, seconds=4.0):
+    """A subject sinking in the frame at whatever speed the camera tilts, so
+    the controller keeps commanding a steady tilt; the camera really tilts
+    ``true_rate_ratio`` times faster than the speed model says."""
+    from production_hub.integrations.panasonic_awp import speed_model
+    import production_hub.tracking.velocity_controller as velocity
+
+    controller = SmoothPtzVelocityController()
+    config = PtzAutomationConfig()
+    pose = PtzMotorPose(42400, 34964, 3450)
+    dt = 1 / 12
+    offsets = []
+    for step in range(round(seconds / dt)):
+        now = 10 + step * dt
+        command = controller.update(
+            actual=pose, desired=pose, config=config, now=now,
+            live_bounds=NormalizedRect(.35, .55, .3, .3), ease_motion=True,
+            responsive_tracking=True, observed_at=now - .25,
+        )
+        offset = command.tilt - 50
+        offsets.append(offset)
+        # AW tilt above 50 lowers the tilt coordinate (see SimulatedPanasonic).
+        units = speed_model.rate("tilt", abs(offset), pose.zoom) * true_rate_ratio * dt
+        pose = PtzMotorPose(pose.pan, round(pose.tilt - (units if offset > 0 else -units)), pose.zoom)
+    return controller._rate_gain[1], offsets, velocity
+
+
+def test_tilt_learns_a_camera_faster_than_its_speed_model():
+    # Live 2026-10-18: at zoom 2600-3000 the tilt ran about twice what the
+    # model promised, so every correction overshot 0.3-0.7 of the frame and
+    # the head bounced between the top edge and the lower third every 2-3 s.
+    gain, offsets, _ = _tilt_loop(2.5)
+    assert 1.8 <= gain <= 2.6
+    # The same request now goes out as a gentler command.
+    assert abs(offsets[-1]) < abs(offsets[10])
+
+
+def test_rate_learning_never_assumes_a_slower_camera():
+    # Believing the camera slower would strengthen every command: the very
+    # overshoot the learning exists to stop.
+    gain, _, velocity = _tilt_loop(0.5)
+    assert gain == velocity._RATE_MINIMUM == 1.0
+
+
+def test_tilt_correction_counts_camera_motion_since_the_frame(monkeypatch):
+    # Live 10-18: a ~0.3 s old frame kept the tilt running after the camera
+    # had already reached the head; the overshoot then tripped the next
+    # correction the other way.
+    from production_hub.integrations.panasonic_awp import speed_model
+    import production_hub.tracking.velocity_controller as velocity
+
+    def tilt_command(compensate):
+        monkeypatch.setattr(velocity, "_COMPENSATE_FRAME_AGE", compensate)
+        controller = SmoothPtzVelocityController()
+        config = PtzAutomationConfig()
+        start = PtzMotorPose(42400, 34964, 3450)
+        span = speed_model.frame_units("tilt", start.zoom)
+        controller.update(actual=start, desired=start, config=config, now=10.0,
+                          live_bounds=NormalizedRect(.35, .35, .3, .3), ease_motion=True,
+                          responsive_tracking=True, observed_at=10.0)
+        # The frame from 10.0 s shows the head 0.3 of a frame low; by 10.3 s
+        # the camera has tilted down that far already.
+        moved = PtzMotorPose(start.pan, round(start.tilt + .3 * span), start.zoom)
+        return controller.update(actual=moved, desired=moved, config=config, now=10.3,
+                                 live_bounds=NormalizedRect(.35, .63, .3, .3), ease_motion=True,
+                                 responsive_tracking=True, observed_at=10.0).tilt
+
+    assert abs(tilt_command(True) - 50) <= 2
+    assert abs(tilt_command(False) - 50) > 2
+
+
+def test_speaker_filling_the_frame_widens_at_once_but_a_normal_shot_stays_calm():
+    # Sunday 10-18 run N (closed-loop replay): the calm zoom sat at full
+    # telephoto for 12 s on someone taller than the frame.
+    config = PtzAutomationConfig()
+    pose = PtzMotorPose(42400, 34964, 3450)
+    wider = PtzMotorPose(42400, 34964, 3300)
+
+    def zoom_commands(bounds):
+        controller = SmoothPtzVelocityController()
+        return [
+            controller.update(actual=pose, desired=wider, config=config, now=10 + i / 12,
+                              live_bounds=bounds, ease_motion=True, responsive_tracking=True).zoom
+            for i in range(6)
+        ]
+
+    assert min(zoom_commands(NormalizedRect(.35, 0.0, .3, 1.0))) < 50
+    assert zoom_commands(NormalizedRect(.35, .15, .3, .7)) == [50] * 6
