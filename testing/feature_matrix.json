@@ -207,7 +207,11 @@
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_tilt_learns_a_camera_faster_than_its_speed_model",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_rate_learning_never_assumes_a_slower_camera",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_tilt_correction_counts_camera_motion_since_the_frame",
-        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_speaker_filling_the_frame_widens_at_once_but_a_normal_shot_stays_calm"
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_speaker_filling_the_frame_widens_at_once_but_a_normal_shot_stays_calm",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_zoom_waits_for_a_walker_to_settle_and_then_tightens_slowly",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_zoom_tightens_only_as_far_as_the_tallest_recent_box_allows",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_lost_person_widens_at_once_but_only_so_far",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_pair_is_placed_by_its_heads_not_centred"
       ],
       "features": [
         "propresenter",

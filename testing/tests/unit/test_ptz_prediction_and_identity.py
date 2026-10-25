@@ -147,7 +147,12 @@ def test_delayed_stage_walk_retains_people_and_settles(count, speed, motor_delay
         DT, DelayedPanasonic, ObservationEffects, evaluate, make_case,
     )
     from testing.harness.ptz_tracking import run_scenario
-    case, _ = make_case('prediction-stage-regression', count=count, speed=speed, direction=direction)
+    # 10 s of standing still after the walk (was 8): since 2026-10-25 the
+    # Dev zoom waits for people to settle and then tightens slowly instead of
+    # snapping back, so a fast trio's zoom-in finishes about 2 s later. The
+    # settle criteria themselves are unchanged.
+    case, _ = make_case('prediction-stage-regression', count=count, speed=speed, direction=direction,
+                        hold=10.)
     case = replace(case, motion_easing_enabled=True, tracking_refinements_enabled=True)
     result = run_scenario(
         case, decision_interval=DT,

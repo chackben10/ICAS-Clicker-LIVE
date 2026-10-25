@@ -3,6 +3,8 @@
 Usage (from the repo root):
   PYTHONPATH=Production_Hub_App:. sunday_closed_loop.py extract TELEMETRY.jsonl ARM END PATHS.json
   PYTHONPATH=<version>/Production_Hub_App:. sunday_closed_loop.py run PATHS.json NAME OUT.json [--release]
+  sunday_closed_loop.py segments TELEMETRY.jsonl      (armed stretches, UTC)
+  PYTHONPATH=<version>/Production_Hub_App:. sunday_closed_loop.py suite PATHS_DIR LABEL [--seeds N] [run options]
 
 The Audience camera never moves, so its detections record where everyone
 really was. This extracts the speaker (the person the PTZ locked at arm time,
@@ -153,7 +155,7 @@ class Noisy:
 
 def evaluate(recording, case, trace=None):
     geometry = build_geometry()
-    visible = lost = wrong = framed = 0
+    visible = lost = wrong = framed = wide = tight = 0
     worst = current = 0.0
     pans, tilts, zooms = [], [], []
     steps = list(zip(recording.steps, case.all_steps))[case.warmup_steps:]
@@ -176,6 +178,10 @@ def evaluate(recording, case, trace=None):
             # and the person neither a speck (gone wide) nor bursting out.
             if .30 <= box.height <= 1.0 and box.y >= -.02:
                 framed += 1
+            elif box.height < .30:
+                wide += 1
+            else:
+                tight += 1
         else:
             lost += 1; current += DT; worst = max(worst, current)
             if any(.25 <= reference_rect_to_ptz_image(p.rect, view).center[0] <= .75 for p in truth[1:]):
@@ -185,6 +191,17 @@ def evaluate(recording, case, trace=None):
     def reversals(values):
         moves = [b - a for a, b in zip(values, values[1:]) if b != a]
         return sum(1 for a, b in zip(moves, moves[1:]) if (a > 0) != (b > 0))
+
+    def zoom_pumps(values, minimum=60):
+        swings, current = [], 0
+        for a, b in zip(values, values[1:]):
+            move = b - a
+            if move and current and (move > 0) != (current > 0):
+                swings.append(current)
+                current = 0
+            current += move
+        swings.append(current)
+        return sum(1 for a, b in zip(swings, swings[1:]) if abs(a) >= minimum and abs(b) >= minimum)
 
     def visible_reversals(axis, values, minimum=0.02):
         # Reversals a viewer sees: the picture swung at least 2% of the
@@ -200,7 +217,8 @@ def evaluate(recording, case, trace=None):
         return sum(1 for a, b in zip(swings, swings[1:]) if abs(a) >= minimum and abs(b) >= minimum)
     total = max(1, visible + lost)
     return {
-        "speaker_in_shot": visible / total, "well_framed": framed / total, "longest_loss_s": worst,
+        "speaker_in_shot": visible / total, "well_framed": framed / total,
+        "too_wide": wide / total, "too_tight": tight / total, "longest_loss_s": worst,
         "framing_someone_else_s": wrong * DT,
         "pan_rev_min": reversals(pans) / minutes, "tilt_rev_min": reversals(tilts) / minutes,
         "pan_visible_rev_min": visible_reversals("pan", pans) / minutes,
@@ -208,11 +226,94 @@ def evaluate(recording, case, trace=None):
         "pan_small_rev_min": visible_reversals("pan", pans, 0.005) / minutes,
         "tilt_small_rev_min": visible_reversals("tilt", tilts, 0.005) / minutes,
         "zoom_busy": sum(1 for a, b in zip(zooms, zooms[1:]) if a != b) / max(1, len(zooms) - 1),
+        # In/out pumping: zoom moves of at least 60 units that reverse.
+        "zoom_pumps_min": zoom_pumps(zooms) / minutes,
         "minutes": minutes,
     }
 
 
+def armed_segments(path, minimum=10.0):
+    """(start, end) UTC HH:MM:SS of each armed stretch at least ``minimum`` s long."""
+    segments, start, last = [], None, None
+    for line in open(path):
+        row = json.loads(line)
+        armed = bool((row.get("automation") or {}).get("armed"))
+        stamp = row["wall_utc"]
+        if armed and start is None:
+            start = stamp
+        if not armed and start is not None:
+            segments.append((start, last))
+            start = None
+        last = stamp
+    if start is not None:
+        segments.append((start, last))
+    return [(a[11:19], b[11:19]) for a, b in segments if ts(b) - ts(a) >= minimum]
+
+
+def suite(argv):
+    """suite PATHS_DIR LABEL [--seeds N] [--groups C,E,R] [run options...]
+
+    Runs every PATHS_DIR/*.json under each seed in parallel subprocesses
+    (with this process's PYTHONPATH), writes PATHS_DIR/results/LABEL/, and
+    prints a time-weighted summary of the single-speaker runs plus groups.
+    """
+    import os
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+
+    folder, label = Path(argv[1]), argv[2]
+    rest = argv[3:]
+    seeds = int(rest[rest.index("--seeds") + 1]) if "--seeds" in rest else 3
+    groups = set(rest[rest.index("--groups") + 1].split(",")) if "--groups" in rest else {"C", "E", "R"}
+    passthrough = [a for i, a in enumerate(rest)
+                   if a not in ("--seeds", "--groups") and (i == 0 or rest[i - 1] not in ("--seeds", "--groups"))]
+    out = folder / "results" / label
+    out.mkdir(parents=True, exist_ok=True)
+    jobs = [(path, seed) for path in sorted(folder.glob("*.json")) for seed in range(seeds)]
+
+    def run(job):
+        path, seed = job
+        target = out / f"{path.stem}-{seed}.json"
+        subprocess.run([sys.executable, __file__, "run", str(path), path.stem, str(target),
+                        "--seed", str(seed), *passthrough],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=os.environ, check=False)
+        return json.load(open(target)) if target.exists() else None
+
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
+        results = [r for r in pool.map(run, jobs) if r]
+
+    def weighted(rows, key):
+        minutes = sum(r["minutes"] for r in rows)
+        return sum(r[key] * r["minutes"] for r in rows) / max(1e-9, minutes)
+
+    for title, rows in (("single", [r for r in results if r["name"] not in groups]),
+                        ("groups", [r for r in results if r["name"] in groups])):
+        if not rows:
+            continue
+        print(f"{label} {title}: framed {100 * weighted(rows, 'well_framed'):.1f}% "
+              f"(wide {100 * weighted(rows, 'too_wide'):.0f}% tight {100 * weighted(rows, 'too_tight'):.0f}%) "
+              f"in-frame {100 * weighted(rows, 'speaker_in_shot'):.1f}% "
+              f"else {sum(r['framing_someone_else_s'] for r in rows) / seeds:.0f}s/seed "
+              f"worst {max(r['longest_loss_s'] for r in rows):.1f}s | "
+              f"pan vis {weighted(rows, 'pan_visible_rev_min'):.1f} small {weighted(rows, 'pan_small_rev_min'):.1f} "
+              f"tilt vis {weighted(rows, 'tilt_visible_rev_min'):.1f} small {weighted(rows, 'tilt_small_rev_min'):.1f} | "
+              f"zoom busy {100 * weighted(rows, 'zoom_busy'):.0f}% pumps {weighted(rows, 'zoom_pumps_min'):.1f}/min")
+        by_run = {}
+        for r in rows:
+            by_run.setdefault(r["name"], []).append(r)
+        print("   " + " ".join(
+            f"{name}:{100 * sum(x['well_framed'] for x in rs) / len(rs):.0f}%/p{sum(x['zoom_pumps_min'] for x in rs) / len(rs):.0f}"
+            for name, rs in sorted(by_run.items())))
+
+
 def main(argv):
+    if argv[0] == "suite":
+        suite(argv)
+        return
+    if argv[0] == "segments":
+        for start, end in armed_segments(argv[1]):
+            print(start, end)
+        return
     if argv[0] == "extract":
         _, path, arm, end, out = argv[:5]
         frames = extract(path, arm, end)

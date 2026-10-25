@@ -1,6 +1,6 @@
 # PTZ tracking: state of the work (handoff for Claude and Codex)
 
-Last updated 2026-10-20 by Claude. Read this before touching PTZ tracking.
+Last updated 2026-10-25 by Claude. Read this before touching PTZ tracking.
 
 ## Repository layout (decided by the user)
 
@@ -372,6 +372,75 @@ Tests:
 Not verified live: all of the above. On the next live test, watch the tilt
 on a standing speaker at zoom 2600-3000, and look for `_rate_gain` settling
 near the real ratio.
+
+## 2026-10-25 live test (749e7b1) and the zoom pump
+
+User verdict: "better", people stay in frame, but still hard to watch,
+"especially when zoomed in"; in duo mode, too much headroom when zoomed out.
+
+Measured (telemetry `ptz-telemetry-20261025-live.jsonl`, runs P/Q/R; recording
+`recordings/20261025-134600-540340`):
+- Tilt bounce fixed: visible (>=2% of frame) tilt reversals 1-4/min (10-18:
+  23/min).
+- **The lens was almost never still**: the zoom changed on 77-82% of pose
+  reports, pumping 2700 <-> 3300 every ~5 s (57 in/out reversals in 8.8
+  armed minutes).
+- Cause: tighten → a few steps trip the escape widening (-320 or more) → the
+  box reads short (Vision flips 0.35 ↔ 0.7 of the frame for one person) → the
+  "restore" zoom-in at up to speed 14 → repeat. Most zoom-out travel came
+  while tracking normally on the PTZ (12,778 units), some in audience handoff
+  (3,021).
+- In the replays, a lock declining a crossing every other decision made the
+  "lost person, widen at once" rule run the lens to its widest setting.
+
+Changes (Dev only, `velocity_controller.py`):
+- Zoom in reluctantly:
+  - only after 3 s with no confirmed walk, escape or missing box;
+  - at most speed 5;
+  - never past the lowest request of the last 2.5 s (the tallest recent box).
+  The speed-14 restore is gone.
+- Escape memory (single subject only): after an escape, don't tighten past
+  the zoom where it began minus 150. That limit relaxes at 8 units/s once
+  calm. Groups that split and regroup still return to their tight two-shot
+  (existing test).
+- Lost-person widening is immediate but bounded: 900 units below where the
+  dropout episode began. Past the bound it holds. The recovery request no
+  longer leaks into the calm zoom request.
+- Groups are placed by their highest head (12% headroom) instead of centred.
+  While a group zoom runs, the tilt follows continuously rather than in
+  calm-hold nudges.
+
+Tool: `sunday_closed_loop.py suite PATHS_DIR LABEL` runs every extracted run ×
+3 seeds in about 40 s. It adds zoom pumps (≥60-unit in/out swings), and
+too-wide/too-tight splits of "well framed". The paths for A-R live in
+`testing/benchmarks/outputs/sunday_paths/` (git-ignored; re-extract with
+`segments` + `extract`).
+
+Single-speaker runs, 3 seeds, 749e7b1 → now:
+- zoom pumps 5.8 → 3.2/min; lens busy 48% → 35%;
+- in frame 85% → 92%; on someone else 31 → 22 s/seed (mostly crowd run K,
+  a seed lottery for every version);
+- well framed 59% → 49%. The cost is **wider shots** (too wide 26% → 43%).
+  This is deliberate, for a pacing speaker.
+
+Groups: pumps 5.2 → 3.4/min, in frame 79% → 91%, on someone else 65 → 26
+s/seed. Group visible tilt reversals rose 0.6 → 1.7/min (headroom tilt during
+zooms).
+
+Tests:
+- New: settle-then-slow zoom-in, tallest-box limit, bounded lost widening,
+  pair headroom.
+- Deliberately changed:
+  - stage-walk hold 8 → 10 s, and the brisk-walk still tail 40 → 60
+    analyses (the zoom-in now finishes later; the settle criteria are
+    unchanged);
+  - edge-pursuit: a group near the top may need no tilt (headroom
+    placement).
+- Fast suite: 539 passed.
+
+Next live check: does a pacing speaker get a steady, slightly wider shot
+without breathing? Does the duo headroom look right zoomed out? Is a wide
+shot too wide?
 
 ## Debugging tools (`testing/tools/ptz_debug/`)
 

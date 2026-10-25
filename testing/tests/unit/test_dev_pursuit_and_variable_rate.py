@@ -402,3 +402,71 @@ def test_speaker_filling_the_frame_widens_at_once_but_a_normal_shot_stays_calm()
 
     assert min(zoom_commands(NormalizedRect(.35, 0.0, .3, 1.0))) < 50
     assert zoom_commands(NormalizedRect(.35, .15, .3, .7)) == [50] * 6
+
+
+def _zoom_run(steps, *, start=3000, group=False):
+    """Feed (bounds, desired_zoom) pairs at 12/s to a controller whose camera
+    obeys the zoom speed it is given; returns (zoom commands, zooms)."""
+    controller = SmoothPtzVelocityController()
+    config = PtzAutomationConfig()
+    zoom = start
+    commands, zooms = [], []
+    for i, (bounds, wanted) in enumerate(steps):
+        pose = PtzMotorPose(42400, 34964, zoom)
+        command = controller.update(
+            actual=pose, desired=PtzMotorPose(42400, 34964, wanted), config=config,
+            now=10 + i / 12, live_bounds=bounds, group_tracking=group,
+            ease_motion=True, responsive_tracking=True,
+        )
+        commands.append(command.zoom)
+        zoom = max(1365, min(3664, zoom + round((command.zoom - 50) * 1.5)))
+        zooms.append(zoom)
+    return commands, zooms
+
+
+def test_zoom_waits_for_a_walker_to_settle_and_then_tightens_slowly():
+    # Live 2026-10-25: a pacing preacher pumped the lens 2700 <-> 3300 every
+    # ~5 s; the zoom snapped back in at up to speed 14 between escapes.
+    walk = [(NormalizedRect(.30 + .02 * i, .25, .12, .40), 3400) for i in range(18)]
+    still = [(NormalizedRect(.66, .25, .12, .40), 3400)] * 84
+    commands, _ = _zoom_run(walk + still)
+    assert all(zoom <= 50 for zoom in commands[:len(walk) + 24])  # walking, then 2 s still
+    assert any(zoom > 50 for zoom in commands)                    # it does tighten in the end
+    assert max(commands) - 50 <= 5                                 # and slowly
+
+
+def test_zoom_tightens_only_as_far_as_the_tallest_recent_box_allows():
+    # Vision's box for one standing person flips between ~0.35 and ~0.7 of
+    # the frame; the short readings asked for a much tighter shot.
+    box = NormalizedRect(.44, .25, .12, .40)
+    steps = [(box, 3600 if i % 2 else 3310) for i in range(80)]
+    commands, _ = _zoom_run(steps, start=3300)
+    assert all(zoom <= 50 for zoom in commands)
+
+
+def test_lost_person_widens_at_once_but_only_so_far():
+    # Sunday replay P: a lock declining a crossing every other decision ran
+    # the lens from 3014 out to the widest setting.
+    seen = (NormalizedRect(.44, .25, .12, .40), 3000)
+    steps = [seen] * 6 + [(None, 1365), (None, 1365), seen] * 60
+    commands, zooms = _zoom_run(steps, start=3000)
+    assert any(zoom < 50 for zoom in commands[6:12])   # widens at once
+    assert min(zooms) >= 3000 - 900 - 60              # but stops about 900 units out (+2 steps)
+
+
+def test_pair_is_placed_by_its_heads_not_centred():
+    # Live 2026-10-25, duo mode: zoomed out, the centred pair left a band of
+    # empty stage above their heads. A single person is unchanged.
+    config = PtzAutomationConfig()
+    pose = PtzMotorPose(42400, 34964, 2600)
+    pair_box = NormalizedRect(.35, .33, .30, .30)
+
+    def tilt(group):
+        controller = SmoothPtzVelocityController()
+        return [controller.update(actual=pose, desired=pose, config=config, now=10 + i / 12,
+                                  live_bounds=pair_box, group_tracking=group, ease_motion=True,
+                                  responsive_tracking=True).tilt for i in range(24)]
+
+    # Aim down (tilt below 50) so the heads rise toward 12% headroom.
+    assert min(tilt(True)) < 50
+    assert all(value == 50 for value in tilt(False))

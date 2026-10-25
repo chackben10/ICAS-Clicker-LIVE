@@ -28,7 +28,6 @@ _RECOVERY_MAX_SPEED = 0.6
 _VELOCITY_TIME_CONSTANT = 0.35
 _IMAGE_EDGE = 0.015
 _ESCAPE_ZOOM_UNITS = 320
-_ESCAPE_RESTORE_SPEED = 14.0
 _TIGHTEN_EDGE_MARGIN = 0.08
 _HEADROOM_TRIGGER = 0.04
 _HEADROOM_TARGET = 0.07
@@ -39,6 +38,18 @@ _CALM_LIMIT = 0.25
 _ZOOM_TIME_CONSTANT = 0.8
 _ZOOM_START = 110
 _ZOOM_STOP = 30
+# Zoom in reluctantly, out decisively, and remember (live 2026-10-25: a
+# pacing preacher made the lens pump 2700 <-> 3300 every ~5 s -- tighten,
+# a few steps trip the escape widening, the box reads short, tighten again
+# at full restore speed).
+_ZOOM_IN_SETTLE_SECONDS = 3.0
+_GROUP_HEADROOM = 0.12
+_LOST_WIDEN_UNITS = 900
+_LOST_ANCHOR_RELEASE = 2.0
+_ZOOM_IN_WINDOW_SECONDS = 2.5
+_ZOOM_IN_MAXIMUM_SPEED = 5.0
+_ZOOM_CEILING_MARGIN = 150.0
+_ZOOM_CEILING_RELAX = 8.0
 _OVERFULL_HEIGHT = 0.92
 _OVERFULL_CLIPPED_HEIGHT = 0.84
 _OVERFULL_TIME_CONSTANT = 0.3
@@ -135,6 +146,13 @@ class SmoothPtzVelocityController:
         self._zoom_request: float | None = None
         self._zooming = False
         self._overfull_height: float | None = None
+        # Recent zoom requests (time, zoom), when the subject last walked or
+        # escaped, and the highest zoom allowed after an escape.
+        self._zoom_requests: list[tuple[float, int]] = []
+        self._restless_at = -1e9
+        self._lost_anchor: int | None = None
+        self._missing_at = -1e9
+        self._zoom_ceiling: float | None = None
         self._edge_speed = (0.0, 0.0)
         # Consecutive same-direction motion readings per axis.
         self._streak_x = 0
@@ -175,6 +193,11 @@ class SmoothPtzVelocityController:
         self._zoom_request = None
         self._zooming = False
         self._overfull_height = None
+        self._zoom_requests = []
+        self._restless_at = -1e9
+        self._lost_anchor = None
+        self._missing_at = -1e9
+        self._zoom_ceiling = None
         self._streak_x = 0
         self._streak_y = 0
         self._calm_x = 0.0
@@ -401,6 +424,7 @@ class SmoothPtzVelocityController:
 
         zoom = actual.zoom
         escaping = False
+        walk_confirmed = False
         self._aim_history.append((now, self._aim_x, self._aim_y))
         self._aim_history = [item for item in self._aim_history if item[0] >= now - 2.0]
         self._pose_history.append((now, float(actual.pan), float(actual.tilt)))
@@ -421,7 +445,14 @@ class SmoothPtzVelocityController:
         if live_bounds is not None:
             center_x, center_y = live_bounds.center
             x_error = center_x - 0.50
-            y_error = center_y - 0.48
+            # Vertical aim. A group is placed by its highest head, not centred:
+            # a pair zoomed out with their box centred left a band of empty
+            # stage above them (live 2026-10-25, duo mode).
+            y_target = (
+                min(0.48, _GROUP_HEADROOM + live_bounds.height / 2.0)
+                if group_tracking else 0.48
+            )
+            y_error = center_y - y_target
             # The box is from a frame ~0.3 s old; the camera has moved since.
             # Where a still subject sits in the picture *now* (+x right,
             # +y down). The urgent rules below act on this, not on the old
@@ -454,7 +485,7 @@ class SmoothPtzVelocityController:
                 # Head in the lower half and body off the bottom: the person
                 # stepped down or crouched, so tilt must go with them.
                 y_error = max(y_error, 0.40 - max(0.0, -moved_y))
-            forced_y = y_error != center_y - 0.48
+            forced_y = y_error != center_y - y_target
             previous_at = self._last_observed_at
             if self._last_live_center is None or previous_at is None:
                 self._last_live_center = (center_x, center_y)
@@ -561,6 +592,9 @@ class SmoothPtzVelocityController:
             walking_now = max(
                 abs(trusted_vx), abs(trusted_vy), abs(self._world_vx),
             ) > 2.5 * _WALK_THRESHOLD
+            # A confirmed walk (consistent readings), for the zoom: raw speed
+            # alone trips on box jitter and would keep the shot wide forever.
+            walk_confirmed = max(abs(trusted_vx), abs(trusted_vy)) > 2.5 * _WALK_THRESHOLD
             self._settled_x = _calm_state(self._settled_x, self._calm_x, walking_now, _CALM_START_X, _CALM_STOP)
             self._settled_y = _calm_state(
                 self._settled_y, self._calm_y, walking_now,
@@ -570,7 +604,13 @@ class SmoothPtzVelocityController:
             # edge or stepping down keeps the raw, urgent error.
             if not walking_now and abs(x_error) < _CALM_LIMIT:
                 x_error = 0.0 if self._settled_x else self._calm_x
-            if not walking_now and abs(y_error) < _CALM_LIMIT:
+            # A group placed by its heads drifts up the frame while the lens
+            # tightens on it; follow that continuously (smoothed) instead of
+            # in calm-hold nudges.
+            zooming_group = group_tracking and abs(self._zoom_delta) >= 1.0
+            if zooming_group:
+                y_error = self._calm_y
+            elif not walking_now and abs(y_error) < _CALM_LIMIT:
                 y_error = 0.0 if self._settled_y else self._calm_y
             target_x = _pursuit_axis(
                 x_error, trusted_vx, self._aim_x,
@@ -641,7 +681,9 @@ class SmoothPtzVelocityController:
         # A request equal to the current zoom is a hold decision (a guard
         # waiting, a partial group), not a new target; averaging it in made
         # the target wander between two modes and the lens chase it.
-        if desired.zoom != actual.zoom:
+        # Without a box the request is the wide camera's recovery estimate,
+        # not a framing wish; it must not leak into the calm request.
+        if desired.zoom != actual.zoom and live_bounds is not None:
             self._zoom_request += (desired.zoom - self._zoom_request) * blend
         zoom_gap = self._zoom_request - actual.zoom
         # A lost person widens at once; a group only when the smoothed
@@ -681,8 +723,21 @@ class SmoothPtzVelocityController:
         )
         if overfull:
             self._zoom_request = float(min(desired.zoom, self._zoom_request))
+        # A lost person widens at once -- that is how the lock finds them
+        # again -- but only so far: the recovery request can be the widest
+        # setting, and a lock declining a crossing every other decision ran
+        # the lens all the way out in the Sunday replays.
+        # The bound is anchored where the dropout episode began; a lock
+        # that claims the person one decision in three must not walk it.
+        if live_bounds is None:
+            if self._lost_anchor is None:
+                self._lost_anchor = actual.zoom
+            self._missing_at = now
+        elif self._lost_anchor is not None and now - self._missing_at >= _LOST_ANCHOR_RELEASE:
+            self._lost_anchor = None
+        lost = live_bounds is None and actual.zoom > self._lost_anchor - _LOST_WIDEN_UNITS
         urgent_widen = (
-            (live_bounds is None and desired.zoom < actual.zoom)
+            (lost and desired.zoom < actual.zoom)
             or (group_tracking and zoom_gap < -_ZOOM_START)
             or overfull
         )
@@ -696,19 +751,48 @@ class SmoothPtzVelocityController:
         )
         target_zoom = self._zoom_target(
             actual,
-            desired if (live_bounds is None and urgent_widen) or overfull else calm_desired,
+            desired if (lost and urgent_widen) or overfull else calm_desired,
             config, now, urgent_widen=urgent_widen,
         )
-        if live_bounds is None and target_zoom > 0:
+        if live_bounds is None and (target_zoom > 0 or not lost):
+            # No box: never tighten, and past the lost-person bound hold.
             target_zoom = 0.0
         if escaping:
             if self._escape_floor is None or now - self._escaped_at > 3.0:
                 # Bound an escape episode to about 1.5x the field of view it
                 # started from, however many times it re-triggers.
                 self._escape_floor = actual.zoom - _ESCAPE_ZOOM_UNITS
+                # That zoom was too tight for how this person moves: do not
+                # tighten back to it until they have been calm a while. A
+                # group that split and regrouped is a different story; it
+                # returns to its tight two-shot.
+                if not group_tracking:
+                    ceiling = actual.zoom - _ZOOM_CEILING_MARGIN
+                    self._zoom_ceiling = (
+                        ceiling if self._zoom_ceiling is None else min(self._zoom_ceiling, ceiling)
+                    )
             self._escape_until = now + 0.4
             self._escaped_at = now
+        if group_tracking:
+            self._zoom_ceiling = None
         walking = max(abs(self._world_vx), abs(self._world_vy)) > 2.5 * _WALK_THRESHOLD
+        if walk_confirmed or escaping or live_bounds is None:
+            self._restless_at = now
+        if self._zoom_ceiling is not None and now - self._restless_at >= _ZOOM_IN_SETTLE_SECONDS:
+            self._zoom_ceiling += _ZOOM_CEILING_RELAX * elapsed
+        # Vision's box flips between a tall and a short reading of the same
+        # person; tighten only as far as the tallest recent box allows (the
+        # lowest recent request), never on the average.
+        if desired.zoom != actual.zoom:
+            self._zoom_requests.append((now, desired.zoom))
+        self._zoom_requests = [
+            item for item in self._zoom_requests if item[0] >= now - _ZOOM_IN_WINDOW_SECONDS
+        ]
+        tighten_limit = min(
+            [zoom for _, zoom in self._zoom_requests] or [desired.zoom]
+        ) - int(config.zoom_deadband_units)
+        if self._zoom_ceiling is not None:
+            tighten_limit = min(tighten_limit, self._zoom_ceiling)
         if now < self._escape_until and (
             self._escape_floor is None or actual.zoom > self._escape_floor
         ):
@@ -723,19 +807,18 @@ class SmoothPtzVelocityController:
             # Tightening into the side edges is the zoom hunt seen live with a
             # pair: fill to the edge, touch it, widen, tighten again.
             target_zoom = 0.0
-        elif walking and target_zoom > 0:
-            # Tightening on someone mid-stride is what walks them out of
-            # shot; wait until they settle.
+        elif target_zoom > 0 and (
+            now - self._restless_at < _ZOOM_IN_SETTLE_SECONDS
+            or actual.zoom >= tighten_limit
+        ):
+            # Tightening on someone mid-stride (or just after) is what walks
+            # them out of shot; past the post-escape ceiling, or past what
+            # even the tallest recent box allows, do not tighten at all.
             target_zoom = 0.0
         elif target_zoom > 0:
-            # Return from a widened shot (escape or handoff) at a steady pace
-            # rather than creeping for many seconds: scale with the distance
-            # still to go, gentle for small trims.
-            remaining = desired.zoom - actual.zoom - int(config.zoom_deadband_units)
-            target_zoom = max(
-                target_zoom,
-                min(_ESCAPE_RESTORE_SPEED, 2.0 + remaining / 250.0 * (_ESCAPE_RESTORE_SPEED - 2.0)),
-            )
+            # Tighten slowly: a creeping zoom-in reads as deliberate, a quick
+            # one at telephoto as the lens breathing.
+            target_zoom = min(target_zoom, _ZOOM_IN_MAXIMUM_SPEED)
         maximum_change = float(config.continuous_speed_slew_per_second) * elapsed
         widening = urgent_widen and (target_zoom < 0 or self._zoom_delta < 0)
         if widening and target_zoom == 0:
@@ -746,6 +829,9 @@ class SmoothPtzVelocityController:
                 target_zoom,
                 max(1.0, maximum_change * (1.5 if widening else 0.55)),
             )
+        if live_bounds is None and not lost and self._zoom_delta < 0:
+            # Reached the lost-person bound: stop there.
+            self._zoom_delta = 0.0
         self.motion_active = bool(
             live_bounds is None
             or escaping

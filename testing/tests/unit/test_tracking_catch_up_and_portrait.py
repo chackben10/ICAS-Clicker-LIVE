@@ -30,7 +30,11 @@ def test_brisk_walk_keeps_people_visible_and_stops_afterward(count, axis, rate):
     k = 3
     fast_moving = [[p.moved(x=p.x+rate*j/k) if axis == 'pan' else p.moved(floor=p.floor-rate*j/k)
                     for p in people] for j in range(12*k)]
-    fast_frames = [people]*8*k + fast_moving + [fast_moving[-1]]*40*k
+    # 60 analyses standing still afterwards (was 40): since 2026-10-25 Dev
+    # waits for the walk to settle and then tightens slowly, so the zoom-in
+    # (and a group's matching tilt) finishes later. The still-afterwards
+    # check is unchanged.
+    fast_frames = [people]*8*k + fast_moving + [fast_moving[-1]]*60*k
     refined = run_scenario(scenario(
         'dev-pursuit-and-portrait', fast_frames,
         initial_pose=pose_framing(fast_frames[0], occupancy=.83),
@@ -67,7 +71,13 @@ def test_edge_pursuit_reaches_higher_speeds_and_only_widens(group, direction):
     assert max(abs(c.pan-50) for c in new[:4]) > max(abs(c.pan-50) for c in old[:4])
     # Aim follows the subject: right of centre -> pan above 50; low -> tilt below 50.
     assert all((c.pan-50)*direction > 0 for c in new)
-    assert all((c.tilt-50)*direction < 0 for c in new)
+    if group and direction < 0:
+        # Dev places a group by its highest head (12% headroom), not by
+        # centring the box: heads already near the top need little or no
+        # tilt, and never a tilt the wrong way (2026-10-25 duo headroom).
+        assert all(c.tilt >= 50 for c in new)
+    else:
+        assert all((c.tilt-50)*direction < 0 for c in new)
     assert all(c.zoom <= 50 for c in new) and any(c.zoom < 50 for c in new)
     assert not controllers[1].halt().moving
 
