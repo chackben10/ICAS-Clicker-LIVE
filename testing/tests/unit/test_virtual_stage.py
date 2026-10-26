@@ -161,3 +161,14 @@ def test_recreation_labels_name_known_people_and_targets():
         entry = labels[test]
         assert entry["target"] in {"gray_jacket", "shawl"}
         assert {value.split("/")[0] for value in entry["segments"].values()} <= {"gray_jacket", "shawl"}
+
+
+def test_fast_mode_analyses_carry_the_frame_capture_time_as_live():
+    from production_hub.video.models import VideoSourceKey
+    from testing.tools.virtual_stage.fast import UNSEEN_LATENCY, analysis_snapshot
+
+    snapshot = analysis_snapshot(VideoSourceKey.PTZ, (), 500.0, 0.25, UNSEEN_LATENCY)
+    # The app knows the frame is 0.15 s old; the first 0.10 s (camera, NDI) it cannot see.
+    assert snapshot.last_analysis_monotonic == 500.0
+    assert snapshot.frame_captured_monotonic == pytest.approx(500.0 - (0.25 - UNSEEN_LATENCY))
+    assert analysis_snapshot(VideoSourceKey.PTZ, (), 500.0, 0.05, 0.10).frame_captured_monotonic == 500.0

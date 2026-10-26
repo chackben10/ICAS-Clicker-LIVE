@@ -48,6 +48,10 @@ from testing.tools.virtual_stage.virtual_home import ensure_home
 from testing.tools.virtual_stage.world import Scene, load_scene, truth
 
 FRAME_RATE = 30.0
+# Of the video latency, the part before the app receives the frame (camera
+# encode, NDI): the app cannot see it. The rest it knows from the frame's
+# capture stamp.
+UNSEEN_LATENCY = 0.10
 PHYSICS = 1 / 120
 
 NOISE = {
@@ -206,6 +210,18 @@ class Detector:
         return tuple(out)
 
 
+def analysis_snapshot(source, subjects, stamp: float, video_latency: float, unseen_latency: float) -> TrackingSnapshot:
+    """One analysis result as the tracking service publishes it.
+
+    As live (tracking/service.py), it carries when the app got the frame,
+    which PtzAutomationService uses as the observation time; only the
+    camera/NDI transport before the app (``unseen_latency``) stays hidden.
+    """
+    return TrackingSnapshot(source=source, state=TrackingState.RUNNING, message="virtual", subjects=subjects,
+                            last_analysis_monotonic=stamp,
+                            frame_captured_monotonic=stamp - max(0.0, video_latency - unseen_latency))
+
+
 def apply_overrides(items: list[str]) -> dict:
     """module.CONSTANT=value against production_hub.tracking (as sunday_closed_loop --set)."""
     applied = {}
@@ -231,7 +247,8 @@ def tracking_config(home: Path) -> CameraTrackingConfig:
 
 
 def run(scene: Scene, *, seed: int = 0, noise: str = "typical", truth_params: dict | None = None,
-        overrides: list[str] = (), video_latency: float = 0.25, label: str = "", save: bool = True) -> dict:
+        overrides: list[str] = (), video_latency: float = 0.25, unseen_latency: float = UNSEEN_LATENCY,
+        label: str = "", save: bool = True) -> dict:
     applied = apply_overrides(list(overrides))
     home_info = ensure_home()
     home = Path(home_info["home"])
@@ -257,8 +274,7 @@ def run(scene: Scene, *, seed: int = 0, noise: str = "typical", truth_params: di
     audience_view = AUDIENCE.view()
 
     def snapshot(source, subjects, stamp):
-        return TrackingSnapshot(source=source, state=TrackingState.RUNNING, message="virtual",
-                                subjects=subjects, last_analysis_monotonic=stamp)
+        return analysis_snapshot(source, subjects, stamp, video_latency, unseen_latency)
 
     def observe(source, detector, view_fn, capture):
         pose = camera.pose_at(t0 + capture)
@@ -306,7 +322,8 @@ def run(scene: Scene, *, seed: int = 0, noise: str = "typical", truth_params: di
         "mode": "fast", "scene_id": scene.spec.get("_id", scene.name), "scene": scene.spec, "label": label,
         "created": datetime.now().isoformat(timespec="seconds"), "seed": seed, "noise": noise,
         "overrides": {k: v for k, v in applied.items()}, "truth_params": camera_truth.as_json(),
-        "video_latency": video_latency, "rate": FRAME_RATE, "targets": targets, "frames": frames,
+        "video_latency": video_latency, "unseen_latency": unseen_latency, "rate": FRAME_RATE,
+        "targets": targets, "frames": frames,
         "commands": [{**c, "t": round(c["t"] - t0, 3)} for c in camera.commands if c["cmd"] not in ("#APC", "#GZ")],
         "detections": detections, "events": events, "compute_seconds": round(elapsed, 2),
     }
@@ -394,7 +411,9 @@ def main(argv=None) -> int:
     parser.add_argument("--set", action="append", default=[], dest="overrides", metavar="module.CONSTANT=value")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--noise", choices=sorted(NOISE), default="typical")
-    parser.add_argument("--latency", type=float, default=0.25)
+    parser.add_argument("--latency", type=float, default=0.25, help="capture to analysis result, seconds")
+    parser.add_argument("--unseen-latency", type=float, default=UNSEEN_LATENCY,
+                        help="part of --latency before the app receives the frame (not in its capture stamp)")
     parser.add_argument("--label", default="")
     parser.add_argument("--truth", default="", help="CameraTruth overrides as JSON")
     parser.add_argument("--json", action="store_true", help="one JSON line: id and metrics")
@@ -402,6 +421,7 @@ def main(argv=None) -> int:
     scene = load_scene(args.scene)
     scene.spec["_id"] = Path(args.scene).stem
     result = run(scene, seed=args.seed, noise=args.noise, overrides=args.overrides, video_latency=args.latency,
+                 unseen_latency=args.unseen_latency,
                  label=args.label, truth_params=json.loads(args.truth) if args.truth else None)
     if args.json:
         print(json.dumps({"id": result["id"], "metrics": result["metrics"], "overrides": result["overrides"],

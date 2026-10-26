@@ -407,6 +407,7 @@ LIVE: Live | None = None
 def _fast_command(body: dict, overrides: list[str], seed: int) -> list[str]:
     command = [sys.executable, "-m", "testing.tools.virtual_stage.fast", body["scene"], "--seed", str(seed),
                "--noise", body.get("noise", "typical"), "--latency", str(float(body.get("latency", 0.25))),
+               "--unseen-latency", str(float(body.get("unseen_latency", fast.UNSEEN_LATENCY))),
                "--label", body.get("label", ""), "--json"]
     if body.get("truth"):
         command += ["--truth", json.dumps(body["truth"])]
