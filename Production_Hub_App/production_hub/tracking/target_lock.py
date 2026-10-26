@@ -66,6 +66,7 @@ class _LockedSubject:
     # swells as two people merge) makes the detector ID worthless; match
     # only near where the person was heading before the crossing began.
     crossing_until: float = 0.0
+    last_ptz_height: float = 0.0
     crossing_started: float = 0.0
     crossing_anchor: NormalizedRect | None = None
     crossing_velocity: tuple[float, float] = (0.0, 0.0)
@@ -90,9 +91,13 @@ class _LockedSubject:
 class _ReferenceCandidate:
     subject: TrackedSubject
     reference_bounds: NormalizedRect
-    # PTZ only: box height x the measured frame height at this zoom (tilt
-    # motor units). Consistent across zoom, unlike the calibration-based
-    # reference height, which is inflated ~1.6x at telephoto.
+    # PTZ only: box height x the frame height at this pose (tilt motor
+    # units), meant to stay put as the lens zooms. Measured on the 10-18 and
+    # 10-25 telemetry, the approved calibration's frame height holds a
+    # standing speaker steadier across zoom (1.75-1.86x spread) than the
+    # speed model's (2.1-2.4x), whose zoom curve is off at 2600-3600; with
+    # it, a zoom-out read the speaker as 1.7x taller and handed the lock to a
+    # bystander (Sunday replay A).
     angular_height: float = 0.0
     # The detector's full box (limbs included) when ``reference_bounds`` is
     # a narrower body box: people crossing touch here first, so crossings
@@ -149,6 +154,8 @@ class SubjectTargetLock:
         # speeds, so a newcomer who has stood calmly in shot for a while can
         # be taken back even without an Audience witness.
         self._ptz_steady: dict[int, tuple[float, list[float]]] = {}
+        # Detector ID -> when it began overlapping the locked speaker.
+        self._overlap_since: dict[int, float] = {}
 
     @property
     def initialized(self) -> bool:
@@ -161,6 +168,7 @@ class SubjectTargetLock:
     def reset(self) -> None:
         self._ptz_history.clear()
         self._ptz_steady.clear()
+        self._overlap_since.clear()
         self._locks.clear()
         self._next_lock_id = 1
         self._formation_deadline = 0.0
@@ -253,11 +261,24 @@ class SubjectTargetLock:
                 continue
             self._update_motion(locked, selected.reference_bounds, now)
             if ptz_match is not None:
+                same_track = ptz_match.subject.track_id == locked.ptz_track_id
                 locked.ptz_track_id = ptz_match.subject.track_id
                 locked.ptz_seen_monotonic = now
                 locked.ptz_seen_center = ptz_match.reference_bounds.center
                 height = ptz_match.angular_height
-                if now >= locked.crossing_until and height > 0.0:
+                # In a packed group the crossing flag can stay up for many
+                # seconds while the speaker's visible height genuinely
+                # changes; freezing it there handed the lock to a bystander
+                # of the old height (Sunday replay A). Keep learning while it
+                # is plainly the same detection changing gradually -- a box
+                # merged with someone stepping in front jumps at once.
+                gradual = (
+                    same_track
+                    and locked.last_ptz_height > 0.0
+                    and abs(height / locked.last_ptz_height - 1.0) <= _HEIGHT_GRADUAL
+                )
+                locked.last_ptz_height = height
+                if (now >= locked.crossing_until or gradual) and height > 0.0:
                     locked.ptz_reference_height = (
                         height if locked.ptz_reference_height <= 0
                         else locked.ptz_reference_height + (height - locked.ptz_reference_height) * 0.2
@@ -634,10 +655,25 @@ class SubjectTargetLock:
             if mine is None:
                 continue
             others = [other for other in candidates if other is not mine]
-            overlapped = any(
-                other.crossing_bounds.intersection_over_union(mine.crossing_bounds)
-                > _CROSSING_OVERLAP
+            # A crossing is someone newly passing over the speaker. In a
+            # packed group neighbours overlap for minutes without crossing;
+            # re-flagging them kept identity on its weakest cues and handed
+            # the lock to a bystander (Sunday replay A).
+            overlapping_now = {
+                other.subject.track_id
                 for other in others
+                if other.crossing_bounds.intersection_over_union(mine.crossing_bounds)
+                > _CROSSING_OVERLAP
+            }
+            for track in overlapping_now:
+                self._overlap_since.setdefault(track, now)
+            self._overlap_since = {
+                track: since for track, since in self._overlap_since.items()
+                if track in overlapping_now
+            }
+            overlapped = any(
+                now - self._overlap_since[track] <= _CROSSING_HOLD_SECONDS
+                for track in overlapping_now
             )
             # A box also grows when someone simply steps out from behind a
             # lectern; that is only a crossing if another person is right
@@ -1006,10 +1042,13 @@ class SubjectTargetLock:
                 )
             except ValueError:
                 continue
+            try:
+                frame_height = float(geometry.image_axis_motor_units(current_pose)[1])
+            except (ValueError, AttributeError, TypeError):
+                frame_height = speed_model.frame_units("tilt", current_pose.zoom)
             candidates.append(_ReferenceCandidate(
                 subject, bounds,
-                angular_height=subject.bounds.height
-                * speed_model.frame_units("tilt", current_pose.zoom),
+                angular_height=subject.bounds.height * frame_height,
                 reference_extent=extent,
             ))
         return candidates
@@ -1196,6 +1235,7 @@ _CROSSING_NEARBY = 0.12
 _CROSSING_HOLD_SECONDS = 0.8
 _CROSSING_BASE = 0.06
 _CROSSING_SPEED = 0.08
+_HEIGHT_GRADUAL = 0.10
 
 # Strict PTZ re-acquisition, in reference-frame units (the Audience view
 # spans the sanctuary; a brisk walk is ~0.1 of it per second).

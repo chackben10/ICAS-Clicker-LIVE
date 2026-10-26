@@ -217,7 +217,12 @@
         "testing/tests/unit/test_body_anchors.py::test_hidden_hips_are_estimated_so_the_torso_centre_does_not_jump",
         "testing/tests/unit/test_body_anchors.py::test_anchors_follow_the_box_briefly_when_pose_drops_out",
         "testing/tests/unit/test_body_anchors.py::test_reprojection_moves_the_anchors_with_the_box",
-        "testing/tests/unit/test_body_anchors.py::test_simulated_reach_grows_the_box_but_not_the_torso"
+        "testing/tests/unit/test_body_anchors.py::test_simulated_reach_grows_the_box_but_not_the_torso",
+        "testing/tests/unit/test_body_anchors.py::test_an_arm_thrown_out_does_not_pan_the_camera",
+        "testing/tests/unit/test_body_anchors.py::test_head_sits_on_the_headroom_line",
+        "testing/tests/unit/test_body_anchors.py::test_raised_hands_near_the_top_widen_the_shot_instead_of_cutting_them",
+        "testing/tests/unit/test_body_anchors.py::test_body_box_spans_head_to_feet_and_the_full_width_unless_narrow",
+        "testing/tests/unit/test_sunday_packed_group.py::test_speaker_in_a_packed_group_keeps_the_lock"
       ],
       "features": [
         "propresenter",

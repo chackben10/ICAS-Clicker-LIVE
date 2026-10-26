@@ -493,9 +493,32 @@ Follow-up commit (tests green, fast suite 549 passed):
 - A zoom-in stops 25 units short of its target and rests until the target
   is 40 units tighter (no late 9-unit nudges).
 
+Crowd identity fix (run A: 25% -> 88% well framed):
+- Crossings are new overlaps only. A neighbour overlapping the speaker for
+  more than the 0.8 s hold no longer keeps the crossing flag up (that had
+  dropped the same-track cue and left height alone deciding).
+- During a crossing the lock keeps learning the speaker's height while it is
+  the same detection changing at most 10% per frame.
+- Angular height uses the approved calibration's frame height (measured
+  steadier across zoom on 10-18 and 10-25 than the speed model).
+- Rebuilt replay heights change at most 15%/s (pose_paths.py).
+- Guarded by test_sunday_packed_group.py: a real 28 s excerpt of run A,
+  closed loop, 3 seeds. It fails without the fix (62% in frame).
+
+Replays now (singles, 6 seeds), 909882c → now:
+- well framed 59% → 83%;
+- in frame 95% → 93%; on someone else 16 → 74 s/seed (D, M and one A
+  seed);
+- headroom error 0.17/0.30 → 0.025/0.083;
+- lens busy 34% → 22%.
+Run I is weak material (speaker unidentified 40% of the time).
+
 Open, in order:
-1. Crowd identity at tight framing (run A, ~30% in frame).
+1. Remaining losses in D and M (≈15-20 s each on someone else).
 2. The damping pass (deferred by the user).
+3. The 3D virtual stage (other session, testing/tools/virtual_stage/,
+   uncommitted): fast mode works; use it once its room is fitted to the
+   photos.
 
 ## Debugging tools (`testing/tools/ptz_debug/`)
 

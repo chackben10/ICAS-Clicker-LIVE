@@ -33,6 +33,9 @@ SMOOTH_SECONDS = 0.7
 # speaker's height is the 85th percentile over a longer window.
 HEIGHT_SECONDS = 12.0
 HEIGHT_QUANTILE = 0.85
+# ... and changes no faster than this fraction per second (walking toward
+# or away from the camera); the windowed quantile could jump 1.3x at once.
+HEIGHT_RATE = 0.15
 
 
 def ts(stamp):
@@ -126,10 +129,16 @@ def main(argv):
         return series[k][1:]
 
     result, with_gesture = [], 0
+    previous = None  # (time, height): a person's height changes gradually
     for (t, people, speaker), (_, box) in zip(frames, raw):
         extra = {}
         if box is not None:
             cx, cy, w, h = smoothed(t)
+            if previous is not None:
+                step = HEIGHT_RATE * max(0.0, t - previous[0])
+                h = min(previous[1] * (1 + step), max(previous[1] * (1 - step), h))
+                cy = (cy - smoothed(t)[3] / 2) + h / 2
+            previous = (t, h)
             top = cy - h / 2
             # Standing proportions over the person's stable height.
             head_to_shoulder = 0.19 * h
