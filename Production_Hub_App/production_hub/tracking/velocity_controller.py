@@ -57,6 +57,10 @@ _ZOOM_FOLLOW_SECONDS = 1.0
 _ZOOM_FOLLOW_SPEED = 3.0
 _HEAD_HOLD = 0.035
 _HEAD_CALM_START = 0.04
+_CLIPPED_REACH = 0.06
+_MINIMUM_OFFSET = 2
+_ZOOM_IN_FINISH = 25
+_ZOOM_IN_RESUME = 40
 # A torso this close to a side edge means the person is leaving the shot.
 _TORSO_EDGE = 0.06
 _ROOM_MAXIMUM_SCALE = 1.3
@@ -176,6 +180,7 @@ class SmoothPtzVelocityController:
         self._room_until = -1e9
         self._reach_history: list[tuple[float, tuple[float, float, float]]] = []
         self._zoomed_at = -1e9
+        self._zoom_in_resting = False
         self._edge_speed = (0.0, 0.0)
         # Consecutive same-direction motion readings per axis.
         self._streak_x = 0
@@ -227,6 +232,7 @@ class SmoothPtzVelocityController:
         self._room_until = -1e9
         self._reach_history = []
         self._zoomed_at = -1e9
+        self._zoom_in_resting = False
         self._streak_x = 0
         self._streak_y = 0
         self._calm_x = 0.0
@@ -470,6 +476,7 @@ class SmoothPtzVelocityController:
         escaping = False
         walk_confirmed = False
         room_scale = 1.0
+        creep_x = creep_y = False
         self._aim_history.append((now, self._aim_x, self._aim_y))
         self._aim_history = [item for item in self._aim_history if item[0] >= now - 2.0]
         self._pose_history.append((now, float(actual.pan), float(actual.tilt)))
@@ -738,6 +745,10 @@ class SmoothPtzVelocityController:
                 y_error, trusted_vy, self._aim_y,
                 hold=hold_y, lookahead=lookahead,
             )
+            # Near centre and nobody walking: a correction too slow to see
+            # never finishes either -- it crawls at speed 1 for seconds.
+            creep_x = not walking_now and abs(x_error) < 2.0 * _CENTER_TOLERANCE_X
+            creep_y = not walking_now and abs(y_error) < 2.0 * hold_y
             # Headroom is not a centring preference: a head at the top edge
             # (someone standing back up, a tall subject) is cut off however
             # small the centre error, so it bypasses the band -- and acts on
@@ -785,6 +796,10 @@ class SmoothPtzVelocityController:
         gain_pan, gain_tilt = self._rate_gain
         self._pan_delta = speed_model.offset_for_picture_speed("pan", self._aim_x / gain_pan, zoom)
         self._tilt_delta = speed_model.offset_for_picture_speed("tilt", -self._aim_y / gain_tilt, zoom)
+        if creep_x and abs(round(self._pan_delta)) < _MINIMUM_OFFSET:
+            self._pan_delta = 0.0
+        if creep_y and abs(round(self._tilt_delta)) < _MINIMUM_OFFSET:
+            self._tilt_delta = 0.0
         # Report what the camera will actually do after integer rounding, so
         # the next lookup of the aim matches the picture that results.
         self._aim_x = gain_pan * speed_model.picture_speed("pan", round(self._pan_delta), zoom)
@@ -929,9 +944,11 @@ class SmoothPtzVelocityController:
         self._zoom_requests = [
             item for item in self._zoom_requests if item[0] >= now - _ZOOM_IN_WINDOW_SECONDS
         ]
+        # ... and stop a little short: the last few dozen units at minimum
+        # speed are not visible as framing, only as a lens that never stops.
         tighten_limit = min(
             [zoom for _, zoom in self._zoom_requests] or [desired.zoom]
-        ) - int(config.zoom_deadband_units)
+        ) - int(config.zoom_deadband_units) - _ZOOM_IN_FINISH
         if self._zoom_ceiling is not None:
             tighten_limit = min(tighten_limit, self._zoom_ceiling)
         if self._room_ceiling is not None:
@@ -953,16 +970,20 @@ class SmoothPtzVelocityController:
             target_zoom = 0.0
         elif target_zoom > 0 and (
             now - self._restless_at < _ZOOM_IN_SETTLE_SECONDS
-            or actual.zoom >= tighten_limit
+            or actual.zoom >= tighten_limit - (_ZOOM_IN_RESUME if self._zoom_in_resting else 0.0)
         ):
             # Tightening on someone mid-stride (or just after) is what walks
             # them out of shot; past the post-escape ceiling, or past what
-            # even the tallest recent box allows, do not tighten at all.
+            # even the tallest recent box allows, do not tighten at all. Once
+            # a zoom-in has come to rest, only a clearly tighter target
+            # restarts it, not a few units that read as a separate nudge.
             target_zoom = 0.0
+            self._zoom_in_resting = True
         elif target_zoom > 0:
             # Tighten slowly: a creeping zoom-in reads as deliberate, a quick
             # one at telephoto as the lens breathing.
             target_zoom = min(target_zoom, _ZOOM_IN_MAXIMUM_SPEED)
+            self._zoom_in_resting = False
         maximum_change = float(config.continuous_speed_slew_per_second) * elapsed
         widening = urgent_widen and (target_zoom < 0 or self._zoom_delta < 0)
         if widening and target_zoom == 0:
@@ -1281,10 +1302,13 @@ def _aw_speed(delta: float) -> int:
 
 def _reach(center: float, body: NormalizedRect, extent: NormalizedRect) -> tuple[float, float, float]:
     """How far the limbs reach above the head and beyond the torso centre."""
+    # A full box touching the frame edge is cut there: the hand reaches
+    # further than it shows, so claim a margin more until it is back inside.
     return (
-        max(0.0, body.y - extent.y),
-        max(0.0, center - extent.x),
-        max(0.0, extent.x + extent.width - center),
+        max(0.0, body.y - extent.y) + (_CLIPPED_REACH if extent.y <= _IMAGE_EDGE else 0.0),
+        max(0.0, center - extent.x) + (_CLIPPED_REACH if extent.x <= _IMAGE_EDGE else 0.0),
+        max(0.0, extent.x + extent.width - center)
+        + (_CLIPPED_REACH if extent.x + extent.width >= 1.0 - _IMAGE_EDGE else 0.0),
     )
 
 

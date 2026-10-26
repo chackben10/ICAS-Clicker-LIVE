@@ -485,15 +485,17 @@ Replays, single speakers, 6 seeds, previous (909882c) → now:
 - Groups slightly worse (tight 10%).
 - The E speaker isn't in the locked group (metric artefact).
 
+Follow-up commit (tests green, fast suite 549 passed):
+- A full box touching the frame edge claims 0.06 more reach, so cut hands
+  widen the shot.
+- Near-centre pan/tilt corrections below AW offset 2 are dropped (they crawl
+  for seconds).
+- A zoom-in stops 25 units short of its target and rests until the target
+  is 40 units tighter (no late 9-unit nudges).
+
 Open, in order:
-1. Crowd identity at tight framing (run A).
-2. Three failing tests:
-   - test_delayed_stage_walk_retains_people_and_settles[±1-3-1.5-0]: tail
-     still nudging (pan 51s);
-   - test_raised_hands_near_the_top_widen_the_shot_instead_of_cutting_them:
-     a hand 0.08 above the frame; the room rule isn't widening enough.
-3. The fast suite has not been run on this commit.
-4. The damping pass (deferred by the user).
+1. Crowd identity at tight framing (run A, ~30% in frame).
+2. The damping pass (deferred by the user).
 
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
