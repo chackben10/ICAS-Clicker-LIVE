@@ -513,6 +513,19 @@ Replays now (singles, 6 seeds), 909882c → now:
 - lens busy 34% → 22%.
 Run I is weak material (speaker unidentified 40% of the time).
 
+Tilt frame-age compensation now runs before the urgent rules. The
+step-down rule had taken the stale frame and overshot the biggest moves.
+Virtual stage (other session's testing/tools/virtual_stage, 10-25 runs P/Q/R
+recreated), with realistic frame timestamps:
+- Q: 97% in shot, 97% well framed;
+- P: 97% / 89%, worst loss 4 s (live build 749e7b1: 93% / 82%, worst 14 s);
+- R: 99.8% / 55%.
+- Visible tilt reversals 2.6-8/min, against 1.2-6 for 749e7b1.
+NOTE: fast.py stamps detections with their arrival time (no
+frame_captured_monotonic), which hides the frame age from the controller and
+made dev look far worse (Q 57% in shot). Live, the tracking service stamps
+the capture time.
+
 Open, in order:
 1. Remaining losses in D and M (≈15-20 s each on someone else).
 2. The damping pass (deferred by the user).

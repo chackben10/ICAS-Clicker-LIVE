@@ -554,6 +554,21 @@ class SmoothPtzVelocityController:
             pan_then, tilt_then = self._pose_at(observed, actual)
             moved_x = (actual.pan - pan_then) / max(1.0, pan_span)
             moved_y = (tilt_then - actual.tilt) / max(1.0, tilt_span)
+            if _COMPENSATE_FRAME_AGE and abs(self._streak_y) < 4:
+                # Tilt on where the head is now, not where the ~0.3 s old
+                # frame shows it: add the camera's measured tilt since that
+                # frame, and its zoom (about the frame centre). Without this
+                # every tilt correction ran a frame's age past the target --
+                # at the camera's real, faster-than-modelled tilt a 0.3-0.7
+                # frame overshoot (live, 10-18). Done before the urgent rules
+                # below, which used to take the stale error and overshoot the
+                # biggest moves most (virtual 10-25 Q: head 0.62 at arm,
+                # tilted to -0.33). Vertically a person is near enough still
+                # for this to be the whole story; horizontally a slow walk
+                # is not, and the pursuit's look-ahead already handles pan.
+                reference_y = live_bounds.y if live_extent is not None else center_y
+                grow = self._magnification(observed, now, actual)
+                y_error += moved_y + (reference_y + moved_y - 0.5) * (grow - 1.0)
             # A box cut off by the frame edge is incomplete: its centre sits
             # inside the frame while the person is further out than it shows.
             # A group wider than the frame touches both edges; its centre is
@@ -580,9 +595,10 @@ class SmoothPtzVelocityController:
                 and live_bounds.y + live_bounds.height >= 1.0 - _IMAGE_EDGE
             ):
                 # Head in the lower half and body off the bottom: the person
-                # stepped down or crouched, so tilt must go with them.
-                y_error = max(y_error, 0.40 - max(0.0, -moved_y))
-            forced_y = y_error != center_y - y_target
+                # stepped down or crouched, so tilt must go with them. (The
+                # error is already where the head is now; the camera's
+                # progress must not be counted twice.)
+                y_error = max(y_error, 0.40)
             previous_at = self._last_observed_at
             if self._last_live_center is None or previous_at is None:
                 self._last_live_center = (center_x, center_y)
@@ -626,20 +642,6 @@ class SmoothPtzVelocityController:
                 self._world_vy += (world_vy - self._world_vy) * blend
                 self._last_live_center = (center_x, center_y)
                 self._last_observed_at = observed
-            if _COMPENSATE_FRAME_AGE and not forced_y and abs(self._streak_y) < 4:
-                # Tilt on where the head is now, not where the ~0.3 s old
-                # frame shows it: add the camera's measured tilt since that
-                # frame. Without this every tilt correction ran a frame's age
-                # past the target -- at the camera's real, faster-than-
-                # modelled tilt a 0.3-0.7 frame overshoot that the next stale
-                # frame corrected the other way (live, 10-18). Vertically a
-                # person is near enough still for this to be the whole
-                # story; horizontally a slow walk is not, and the pursuit's
-                # look-ahead already handles pan.
-                # ... and the zoom since that frame (about the frame centre).
-                reference_y = live_bounds.y if live_extent is not None else center_y
-                grow = self._magnification(observed, now, actual)
-                y_error += moved_y + (reference_y + moved_y - 0.5) * (grow - 1.0)
             # Widen rather than lose someone: a person still heading out past
             # the comfortable band is moving faster than a tight shot can
             # follow, so open the frame until they are safely inside it.

@@ -470,3 +470,34 @@ def test_pair_is_placed_by_its_heads_not_centred():
     # Aim down (tilt below 50) so the heads rise toward 12% headroom.
     assert min(tilt(True)) < 50
     assert all(value == 50 for value in tilt(False))
+
+
+def test_step_down_rule_acts_on_where_the_head_is_now():
+    # Virtual stage, 2026-10-25 run Q: armed with the head low and the body
+    # cut by the bottom edge, the urgent step-down rule took the stale frame
+    # (and skipped the frame-age correction), so the tilt ran past the
+    # headroom line and lost the man. A stale frame plus the camera's known
+    # movement must command what a fresh frame of the same moment would.
+    from production_hub.integrations.panasonic_awp import speed_model
+
+    config = PtzAutomationConfig()
+    start = PtzMotorPose(42400, 34964, 3000)
+    span = speed_model.frame_units("tilt", start.zoom)
+    moved = PtzMotorPose(start.pan, round(start.tilt + .1 * span), start.zoom)
+
+    first = NormalizedRect(.40, .60, .20, .40)  # head at 0.60, body off the bottom
+
+    def tilt(box, observed):
+        controller = SmoothPtzVelocityController()
+        controller.update(actual=start, desired=start, config=config, now=10.0,
+                          live_bounds=first, ease_motion=True, responsive_tracking=True,
+                          observed_at=10.0)
+        return controller.update(actual=moved, desired=moved, config=config, now=10.3,
+                                 live_bounds=box, ease_motion=True, responsive_tracking=True,
+                                 observed_at=observed).tilt
+
+    # Stale: the 10.0 s frame again at 10.3 s, after the camera tilted down
+    # 0.1 of a frame. Fresh: a 10.3 s frame with the head where it is now.
+    stale = tilt(first, 10.0)
+    fresh = tilt(NormalizedRect(.40, .50, .20, .50), 10.3)
+    assert abs(stale - fresh) <= 1
