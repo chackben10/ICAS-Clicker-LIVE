@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual Stage</title>
+<script type="importmap">
+{"imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+<style>
+:root {
+  --bg: #111317; --panel: #1a1d23; --panel2: #22262e; --line: #2f343d; --text: #e6e8ec; --muted: #9aa1ad;
+  --accent: #5aa9ff; --good: #4cc38a; --bad: #ff6b6b; --warn: #f5b84b; --truth: #4cc38a; --det: #ff9f43;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+button, select, input, textarea { font: inherit; color: var(--text); background: var(--panel2);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #08111d; font-weight: 600; }
+button.on { border-color: var(--accent); color: var(--accent); }
+textarea { width: 100%; resize: vertical; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+header { display: flex; align-items: center; gap: 14px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+header .tabs { display: flex; gap: 4px; }
+header .grow { flex: 1; }
+#status { color: var(--muted); font-size: 12px; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; height: calc(100% - 45px); }
+#viewer { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-width: 0; }
+#views { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px; padding: 8px; min-height: 0; }
+#programs { display: grid; gap: 8px; grid-auto-rows: min-content; align-content: start; min-width: 0; }
+#programs.ab { grid-template-columns: 1fr 1fr; }
+#side-views { display: grid; gap: 8px; grid-auto-rows: min-content; align-content: start; min-width: 0; }
+.view { position: relative; background: #000; border-radius: 6px; overflow: hidden; aspect-ratio: 16 / 9; }
+.view canvas, .view video { position: absolute; inset: 0; width: 100%; height: 100%; }
+.view video { object-fit: contain; background: #000; }
+.view .label { position: absolute; left: 8px; top: 6px; font-size: 11px; font-weight: 600; letter-spacing: .4px;
+  background: rgba(0,0,0,.55); padding: 2px 7px; border-radius: 4px; pointer-events: none; }
+.view .hud { position: absolute; left: 8px; bottom: 6px; right: 8px; font: 11px ui-monospace, Menlo, monospace;
+  color: #fff; text-shadow: 0 1px 2px #000; pointer-events: none; white-space: pre; }
+.view.director { aspect-ratio: 4 / 3; }
+#timeline { border-top: 1px solid var(--line); padding: 8px 10px; }
+#transport { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+#transport .time { font: 12px ui-monospace, Menlo, monospace; min-width: 120px; }
+#transport .spacer { flex: 1; }
+#track { width: 100%; height: 96px; display: block; background: var(--panel); border-radius: 6px; cursor: pointer; }
+aside { border-left: 1px solid var(--line); overflow-y: auto; background: var(--panel); }
+aside section { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 0 8px; }
+.row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }
+.row label { color: var(--muted); min-width: 64px; }
+.row select, .row input { flex: 1; min-width: 0; }
+.runs { max-height: 260px; overflow-y: auto; }
+.run { padding: 6px 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; margin-bottom: 3px; }
+.run:hover { background: var(--panel2); }
+.run.a { border-color: var(--accent); }
+.run.b { border-color: var(--warn); }
+.run .t { font-weight: 600; font-size: 12px; }
+.run .m { color: var(--muted); font-size: 11px; }
+table.metrics { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.metrics td, table.metrics th { padding: 3px 4px; border-bottom: 1px solid var(--line); text-align: right; }
+table.metrics td:first-child, table.metrics th:first-child { text-align: left; color: var(--muted); }
+.better { color: var(--good); } .worse { color: var(--bad); }
+.notes .note { display: flex; gap: 6px; align-items: baseline; padding: 4px 0; border-bottom: 1px dashed var(--line); cursor: pointer; }
+.notes .note .when { font: 11px ui-monospace, Menlo, monospace; color: var(--muted); }
+.notes .note .x { margin-left: auto; color: var(--muted); }
+.pill { display: inline-block; padding: 0 6px; border-radius: 9px; font-size: 11px; font-weight: 600; }
+.pill.like { background: #1f4d36; color: #8ff0bf; } .pill.dislike { background: #5a2222; color: #ffb3b3; }
+.pill.note { background: #4d3d17; color: #ffd98a; }
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+code.cmd { display: block; white-space: pre-wrap; word-break: break-all; background: #0d0f12; padding: 6px; border-radius: 6px;
+  font-size: 11px; margin: 4px 0; }
+#editor-wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+#plan { width: 100%; aspect-ratio: 1 / 1.6; background: #15181d; border-radius: 6px; cursor: crosshair; }
+.sweep table { width: 100%; font-size: 11px; border-collapse: collapse; }
+.sweep td, .sweep th { padding: 2px 4px; border-bottom: 1px solid var(--line); text-align: right; }
+.sweep tr { cursor: pointer; } .sweep tr:hover td { background: var(--panel2); }
+.legend span { margin-right: 10px; font-size: 11px; }
+.legend i { display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 4px; }
+@media (max-width: 1100px) {
+  main { grid-template-columns: 1fr; height: auto; }
+  #views { grid-template-columns: 1fr; }
+  aside { border-left: 0; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>Virtual Stage</h1>
+  <div class="tabs">
+    <button data-tab="replay" class="on">Replay &amp; tune</button>
+    <button data-tab="live">Live with Production Hub</button>
+    <button data-tab="scenes">Scenes</button>
+    <button data-tab="room">Room check</button>
+  </div>
+  <div class="grow"></div>
+  <div id="status">loading…</div>
+</header>
+<main>
+  <div id="viewer">
+    <div id="views">
+      <div id="programs">
+        <div class="view" id="view-a"><canvas width="960" height="540"></canvas><canvas class="overlay" width="960" height="540"></canvas>
+          <div class="label">PROGRAM · PTZ <span class="which">A</span></div><div class="hud"></div></div>
+        <div class="view hidden" id="view-b"><canvas width="960" height="540"></canvas><canvas class="overlay" width="960" height="540"></canvas>
+          <div class="label" style="color:var(--warn)">PROGRAM · PTZ <span class="which">B</span></div><div class="hud"></div></div>
+      </div>
+      <div id="side-views">
+        <div class="view hidden" id="view-real"><video muted playsinline preload="auto"></video>
+          <div class="label" style="color:var(--warn)">REAL PTZ · diagnostic recording (±1-2 s)</div><div class="hud"></div></div>
+        <div class="view" id="view-aud"><canvas width="960" height="540"></canvas><canvas class="overlay" width="960" height="540"></canvas>
+          <div class="label">AUDIENCE CAM</div><div class="hud"></div></div>
+        <div class="view director" id="view-dir"><canvas width="800" height="600"></canvas>
+          <div class="label">3D · drag to orbit</div></div>
+        <div class="legend muted">
+          <span><i style="background:var(--truth)"></i>truth (torso, head, extent)</span>
+          <span><i style="background:var(--det)"></i>app detections</span>
+          <span><i style="background:#fff"></i>guides</span>
+        </div>
+      </div>
+    </div>
+    <div id="timeline">
+      <div id="transport">
+        <button id="play">▶ Play</button>
+        <select id="speed"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>
+        <span class="time" id="time">0.00 / 0.00 s</span>
+        <button id="like" title="L">👍 Like here</button>
+        <button id="dislike" title="D">👎 Don't like</button>
+        <input id="note-text" placeholder="What do you see? (N to note)" style="flex:1; min-width:180px">
+        <button id="note">Add note</button>
+        <span class="spacer"></span>
+        <label class="muted"><input type="checkbox" id="ov-truth" checked> truth</label>
+        <label class="muted"><input type="checkbox" id="ov-det" checked> detections</label>
+        <label class="muted"><input type="checkbox" id="ov-guides" checked> guides</label>
+        <label class="muted"><input type="checkbox" id="ov-photo"> real photo</label>
+        <label class="muted" title="For recreated live tests: what the real camera did"><input type="checkbox" id="ov-real" checked> real camera</label>
+      </div>
+      <canvas id="track" width="1600" height="192"></canvas>
+    </div>
+  </div>
+  <aside>
+    <section data-panel="replay">
+      <h2>Runs</h2>
+      <div class="row"><span class="muted">Click: watch as A · ⌥-click: compare as B</span>
+        <button id="refresh-runs" style="margin-left:auto">↻</button><button id="clear-b">Clear B</button></div>
+      <div class="runs" id="runs"></div>
+    </section>
+    <section data-panel="replay">
+      <h2>Scores (from truth)</h2>
+      <table class="metrics" id="metrics"></table>
+    </section>
+    <section data-panel="replay">
+      <h2>Notes on this run</h2>
+      <div class="notes" id="notes"><span class="muted">Play a run and press 👍 / 👎 where it looks right or wrong.</span></div>
+    </section>
+    <section data-panel="replay">
+      <h2>Fast run (tracking in-process, ~40× real time)</h2>
+      <div class="row"><label>Scene</label><select id="fast-scene"></select></div>
+      <div class="row"><label>Detector</label><select id="fast-noise"></select>
+        <label style="min-width:auto">seed</label><input id="fast-seed" type="number" value="0" style="max-width:60px"></div>
+      <div class="row"><label>Label</label><input id="fast-label" placeholder="e.g. headroom 12%"></div>
+      <div class="muted" style="margin-bottom:4px">Overrides, one per line: <code>module.CONSTANT=value</code></div>
+      <textarea id="fast-overrides" rows="3" placeholder="velocity_controller._HEADROOM=0.12"></textarea>
+      <div class="row" style="margin-top:6px"><button class="primary" id="fast-run">Run</button>
+        <label class="muted"><input type="checkbox" id="fast-compare" checked> compare with current A</label></div>
+      <details><summary class="muted">Constants (current values)</summary><div id="constants" class="muted" style="font:11px ui-monospace,Menlo,monospace"></div></details>
+      <h2 style="margin-top:12px">Sweep one constant</h2>
+      <div class="row"><label>Constant</label><select id="sweep-constant"></select></div>
+      <div class="row"><label>Values</label><input id="sweep-values" placeholder="0.06, 0.08, 0.10, 0.12"></div>
+      <div class="row"><label>Seeds</label><input id="sweep-seeds" type="number" value="2" style="max-width:60px">
+        <button id="sweep-run">Sweep</button></div>
+      <div class="sweep" id="sweep"></div>
+    </section>
+    <section data-panel="live" class="hidden">
+      <h2>Production Hub Dev on virtual cameras</h2>
+      <p class="muted">The app runs unmodified with its own home folder: it receives these two views as NDI
+        (<b>Virtual Stage - PTZ Cam</b>, <b>Virtual Stage - Audience Cam</b>), runs Apple Vision and its tracking,
+        and drives the virtual AW-HE120 at 127.0.0.1:8650 over the real AW HTTP protocol. ProPresenter, OBS, MIDI and VISCA are off in that home.</p>
+      <div class="row"><label>Scene</label><select id="live-scene"></select></div>
+      <div class="row"><label>Label</label><input id="live-label" placeholder="optional"></div>
+      <div class="row">
+        <button id="on-air">1 · Cameras on air</button>
+        <button id="launch-app">2 · Launch Dev (virtual)</button>
+      </div>
+      <div class="row"><button class="primary" id="live-start">3 · Run scene</button><button id="live-stop">Stop &amp; save</button></div>
+      <div class="muted">Or launch it yourself from Terminal:</div>
+      <code class="cmd" id="launch-cmd"></code>
+      <div id="live-status" class="muted" style="white-space:pre-wrap; font:11px ui-monospace,Menlo,monospace"></div>
+      <p class="muted">Keep this tab visible while live: it renders the camera feeds. A run is saved when the scene ends and appears under Replay.</p>
+    </section>
+    <section data-panel="scenes" class="hidden">
+      <h2>Scenes</h2>
+      <div class="row"><select id="scene-pick"></select><button id="scene-preview">Preview</button></div>
+      <p class="muted">Floor plan from above (stage at top). Drag a dot to move a start point or waypoint; click empty floor with a person selected to add a waypoint to their last walk; ⌥-click a waypoint to delete it.</p>
+      <div id="editor-wrap"><canvas id="plan" width="560" height="896"></canvas></div>
+      <div class="row"><label>Person</label><select id="scene-person"></select></div>
+      <textarea id="scene-json" rows="16"></textarea>
+      <div class="row"><input id="scene-save-name" placeholder="save as (id)"><button class="primary" id="scene-save">Save</button></div>
+      <div id="scene-msg" class="muted"></div>
+    </section>
+    <section data-panel="room" class="hidden">
+      <h2>Room check</h2>
+      <p class="muted">Put the virtual cameras at the real calibration poses and fade in the real photos, to check the room and camera placement. The numbers live in <code>venue.py</code> and <code>optics.py</code>.</p>
+      <div class="row"><label>PTZ pose</label><select id="room-pose"></select></div>
+      <div class="row"><label>Photo</label><input type="range" id="room-opacity" min="0" max="1" step="0.05" value="0.5"></div>
+    </section>
+  </aside>
+</main>
+<script type="module" src="/web/app.js"></script>
+</body>
+</html>
