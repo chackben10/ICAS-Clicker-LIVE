@@ -6,7 +6,7 @@ All scoring uses independent subject truth, never the detector's claimed boxes.
 from __future__ import annotations
 from dataclasses import dataclass, replace
 import math
-from production_hub.tracking.models import NormalizedRect
+from production_hub.tracking.models import BodyAnchors, NormalizedRect
 from production_hub.tracking.ptz_geometry import PtzMotorPose
 from production_hub.video.models import VideoSourceKey
 from testing.harness.ptz_tracking import (
@@ -28,9 +28,20 @@ class StagePerson:
     seen_by_ptz: bool = True
     seen_by_audience: bool = True
     detector_suffix: int = 0
+    # Head/shoulder/hip anchors in reference coordinates; None means a
+    # standing person whose box runs head to feet.
+    anatomy: BodyAnchors | None = None
     @property
     def rect(self):
         return NormalizedRect(self.x-self.width/2,self.y-self.height/2,self.width,self.height)
+    @property
+    def body(self):
+        if self.anatomy is not None:
+            return self.anatomy
+        top=self.y-self.height/2
+        return BodyAnchors(head_x=self.x,head_y=top+.06*self.height,head_top=top,
+                           shoulder_x=self.x,shoulder_y=top+.19*self.height,
+                           hip_x=self.x,hip_y=top+.52*self.height)
 
 
 class DelayedPanasonic(SimulatedPanasonic):

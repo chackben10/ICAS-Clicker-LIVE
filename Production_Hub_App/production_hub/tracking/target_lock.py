@@ -35,6 +35,9 @@ class SubjectLockObservation:
     # Audience matches whose detector ID was bound while the PTZ saw the same
     # person -- identity proven, not merely inferred from motion.
     verified_audience_matches: int = 0
+    # Someone is passing the locked speaker and the lock is withholding the
+    # PTZ match until they separate: hold the shot, it is not a loss.
+    crossing: bool = False
 
 
 @dataclass(slots=True)
@@ -91,6 +94,14 @@ class _ReferenceCandidate:
     # motor units). Consistent across zoom, unlike the calibration-based
     # reference height, which is inflated ~1.6x at telephoto.
     angular_height: float = 0.0
+    # The detector's full box (limbs included) when ``reference_bounds`` is
+    # a narrower body box: people crossing touch here first, so crossings
+    # are judged on it.
+    reference_extent: NormalizedRect | None = None
+
+    @property
+    def crossing_bounds(self) -> NormalizedRect:
+        return self.reference_extent or self.reference_bounds
 
 
 class SubjectTargetLock:
@@ -315,6 +326,9 @@ class SubjectTargetLock:
         return SubjectLockObservation(
             audience=_matched_snapshot(audience, audience_matches),
             ptz=_matched_snapshot(ptz, ptz_matches),
+            crossing=self.strict_identity and any(
+                now < getattr(item, "crossing_until", 0.0) for item in self._locks
+            ),
             initialized=True,
             lock_count=len(self._locks),
             matched_lock_count=(
@@ -621,7 +635,7 @@ class SubjectTargetLock:
                 continue
             others = [other for other in candidates if other is not mine]
             overlapped = any(
-                other.reference_bounds.intersection_over_union(mine.reference_bounds)
+                other.crossing_bounds.intersection_over_union(mine.crossing_bounds)
                 > _CROSSING_OVERLAP
                 for other in others
             )
@@ -629,7 +643,7 @@ class SubjectTargetLock:
             # lectern; that is only a crossing if another person is right
             # there now or was a moment ago (merged into this box).
             nearby = any(
-                other.reference_bounds.center_distance(mine.reference_bounds) < _CROSSING_NEARBY
+                other.crossing_bounds.center_distance(mine.crossing_bounds) < _CROSSING_NEARBY
                 for other in others
             ) or any(
                 track != locked.ptz_track_id
@@ -986,12 +1000,17 @@ class SubjectTargetLock:
         ):
             try:
                 bounds = geometry.ptz_rect_to_reference(subject.bounds, current_pose)
+                extent = (
+                    None if subject.extent is None
+                    else geometry.ptz_rect_to_reference(subject.extent, current_pose)
+                )
             except ValueError:
                 continue
             candidates.append(_ReferenceCandidate(
                 subject, bounds,
                 angular_height=subject.bounds.height
                 * speed_model.frame_units("tilt", current_pose.zoom),
+                reference_extent=extent,
             ))
         return candidates
 
@@ -1366,6 +1385,7 @@ def _offset_candidate(
     offset_y: float,
 ) -> _ReferenceCandidate:
     bounds = candidate.reference_bounds
+    extent = candidate.reference_extent
     return _ReferenceCandidate(
         candidate.subject,
         NormalizedRect(
@@ -1375,6 +1395,9 @@ def _offset_candidate(
             bounds.height,
         ),
         candidate.angular_height,
+        None if extent is None else NormalizedRect(
+            extent.x + offset_x, extent.y + offset_y, extent.width, extent.height,
+        ),
     )
 
 

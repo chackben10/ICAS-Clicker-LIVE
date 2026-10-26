@@ -73,3 +73,63 @@ def test_simulated_reach_grows_the_box_but_not_the_torso():
     assert reaching.rect.width > still.rect.width and reaching.rect.y < still.rect.y
     assert reaching.body == still.body
     assert reaching.rect.center[0] != still.body.torso_x
+
+
+def _framing_run(frames, **kwargs):
+    from testing.harness.ptz_tracking import pose_framing, run_scenario, scenario
+    return run_scenario(
+        scenario('torso-framing', frames, initial_pose=pose_framing(frames[0], occupancy=kwargs.pop('occupancy', .70)),
+                 motion_easing_enabled=True, tracking_refinements_enabled=True),
+        decision_interval=1 / 12,
+    )
+
+
+def test_an_arm_thrown_out_does_not_pan_the_camera():
+    # User design 2026-10-25: limbs are for room and zoom, not pan. A still
+    # speaker gesturing to one side used to drag the box centre and the camera.
+    speaker = person('speaker', x=.50)
+    frames = [[speaker]] * 30
+    frames += [[speaker.moved(reach=(0.0, .03 * min(1.0, j / 4), 0.0))] for j in range(40)]
+    frames += [[speaker]] * 30
+    recording = _framing_run(frames)
+    pans = [step.pan for step in recording.steps]
+    assert max(pans) - min(pans) <= 20
+
+
+def test_head_sits_on_the_headroom_line():
+    from production_hub.tracking.velocity_controller import _HEADROOM
+    from testing.harness.ptz_tracking import build_geometry, ptz_view_box, reference_rect_to_ptz_image
+    from production_hub.tracking.ptz_geometry import PtzMotorPose
+    speaker = person('speaker', x=.50)
+    recording = _framing_run([[speaker]] * 120)
+    final = recording.final
+    view = ptz_view_box(build_geometry(), PtzMotorPose(final.pan, final.tilt, final.zoom))
+    box = reference_rect_to_ptz_image(speaker.rect, view)
+    head_top = speaker.body.between(speaker.rect, box).head_top
+    assert abs(head_top - _HEADROOM) <= 0.05
+
+
+def test_raised_hands_near_the_top_widen_the_shot_instead_of_cutting_them():
+    from testing.harness.ptz_tracking import build_geometry, ptz_view_box, reference_rect_to_ptz_image
+    from production_hub.tracking.ptz_geometry import PtzMotorPose
+    speaker = person('speaker', x=.50)
+    raised = speaker.moved(reach=(0.0, 0.0, .03))
+    recording = _framing_run([[speaker]] * 40 + [[raised]] * 80)
+    final = recording.final
+    view = ptz_view_box(build_geometry(), PtzMotorPose(final.pan, final.tilt, final.zoom))
+    assert reference_rect_to_ptz_image(raised.rect, view).y >= 0.0
+    assert final.zoom < recording.steps[39].zoom
+
+
+def test_body_box_spans_head_to_feet_and_the_full_width_unless_narrow():
+    from production_hub.tracking.models import body_box
+    box = NormalizedRect(.30, .20, .40, .40)  # an upper-body box, arms out
+    body = BodyAnchors(head_x=.5, head_y=.24, head_top=.20, shoulder_x=.5, shoulder_y=.30,
+                       hip_x=.5, hip_y=.50)
+    wide = body_box(box, body)
+    assert abs(wide.x - .30) < 1e-9 and abs(wide.width - .40) < 1e-9
+    assert abs(wide.y + wide.height - (.20 + 1.95 * .30)) < 1e-9  # feet from the pose
+    at_podium = body_box(box, body, podium=True)
+    assert abs(at_podium.y + at_podium.height - .60) < 1e-9   # the lectern's edge
+    narrow = body_box(box, body, full_width=False)
+    assert narrow.width < wide.width and abs(narrow.x + narrow.width / 2 - .5) < 1e-9

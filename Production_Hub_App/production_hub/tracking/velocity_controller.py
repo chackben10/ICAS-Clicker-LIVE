@@ -44,7 +44,24 @@ _ZOOM_STOP = 30
 # at full restore speed).
 _ZOOM_IN_SETTLE_SECONDS = 3.0
 _GROUP_HEADROOM = 0.12
+# Body-box framing (user design, 2026-10-25): the head top sits HEADROOM
+# from the top of the frame; limbs (the full box) only claim room near an
+# edge, first by recomposing up to COMPOSE_LIMIT of the frame, then by
+# zooming out, and the shot stays that wide for ROOM_HOLD after.
+_HEADROOM = 0.10
+_ROOM_EDGE = 0.03
+_COMPOSE_LIMIT = 0.06
+_ROOM_HOLD_SECONDS = 4.0
+_ROOM_QUANTILE = 0.8
+_ZOOM_FOLLOW_SECONDS = 1.0
+_ZOOM_FOLLOW_SPEED = 3.0
+_HEAD_HOLD = 0.035
+_HEAD_CALM_START = 0.04
+# A torso this close to a side edge means the person is leaving the shot.
+_TORSO_EDGE = 0.06
+_ROOM_MAXIMUM_SCALE = 1.3
 _LOST_WIDEN_UNITS = 900
+_ABSENT_RESTLESS_SECONDS = 0.5
 _LOST_ANCHOR_RELEASE = 2.0
 _ZOOM_IN_WINDOW_SECONDS = 2.5
 _ZOOM_IN_MAXIMUM_SPEED = 5.0
@@ -137,6 +154,7 @@ class SmoothPtzVelocityController:
         self._last_target_x = 0.0
         self._last_target_y = 0.0
         self._pose_history: list[tuple[float, float, float]] = []
+        self._zoom_history: list[tuple[float, float]] = []
         # Real picture speed / modelled picture speed per axis, learned from
         # the camera's reported position. Kept across re-arms: it belongs to
         # the camera, not the subject.
@@ -150,9 +168,14 @@ class SmoothPtzVelocityController:
         # escaped, and the highest zoom allowed after an escape.
         self._zoom_requests: list[tuple[float, int]] = []
         self._restless_at = -1e9
+        self._present_at = -1e9
         self._lost_anchor: int | None = None
         self._missing_at = -1e9
         self._zoom_ceiling: float | None = None
+        self._room_ceiling: float | None = None
+        self._room_until = -1e9
+        self._reach_history: list[tuple[float, tuple[float, float, float]]] = []
+        self._zoomed_at = -1e9
         self._edge_speed = (0.0, 0.0)
         # Consecutive same-direction motion readings per axis.
         self._streak_x = 0
@@ -190,14 +213,20 @@ class SmoothPtzVelocityController:
         self._last_target_x = 0.0
         self._last_target_y = 0.0
         self._pose_history = []
+        self._zoom_history = []
         self._zoom_request = None
         self._zooming = False
         self._overfull_height = None
         self._zoom_requests = []
         self._restless_at = -1e9
+        self._present_at = -1e9
         self._lost_anchor = None
         self._missing_at = -1e9
         self._zoom_ceiling = None
+        self._room_ceiling = None
+        self._room_until = -1e9
+        self._reach_history = []
+        self._zoomed_at = -1e9
         self._streak_x = 0
         self._streak_y = 0
         self._calm_x = 0.0
@@ -223,6 +252,9 @@ class SmoothPtzVelocityController:
         image_motion_scale: tuple[float, float] | None = None,
         frame_spans: tuple[float, float] | None = None,
         observed_at: float | None = None,
+        live_extent: NormalizedRect | None = None,
+        hold_still: bool = False,
+        live_torso: tuple[float, float] | None = None,
     ) -> PtzVelocityCommand:
         elapsed = (
             1.0 / max(1.0, float(config.decision_fps))
@@ -230,6 +262,14 @@ class SmoothPtzVelocityController:
             else max(0.04, min(0.50, now - self._last_update))
         )
         self._last_update = now
+        if responsive_tracking and hold_still and live_bounds is None:
+            # Someone is crossing the speaker and identity is withheld until
+            # they separate: hold the shot. Widening and re-aiming on the
+            # wide camera there swung the picture away and back.
+            self._pan_delta = self._tilt_delta = self._zoom_delta = 0.0
+            self._aim_x = self._aim_y = 0.0
+            self.motion_active = True
+            return PtzVelocityCommand()
         if responsive_tracking:
             return self._pursue(
                 actual=actual,
@@ -241,6 +281,8 @@ class SmoothPtzVelocityController:
                 group_tracking=group_tracking,
                 frame_spans=frame_spans,
                 observed_at=observed_at,
+                live_extent=live_extent,
+                live_torso=live_torso,
             )
         easing = ease_motion and not group_tracking and live_bounds is not None
 
@@ -412,6 +454,8 @@ class SmoothPtzVelocityController:
         group_tracking: bool,
         frame_spans: tuple[float, float] | None,
         observed_at: float | None = None,
+        live_extent: NormalizedRect | None = None,
+        live_torso: tuple[float, float] | None = None,
     ) -> PtzVelocityCommand:
         """Follow in picture speed: match the subject's motion, then centre it.
 
@@ -425,9 +469,12 @@ class SmoothPtzVelocityController:
         zoom = actual.zoom
         escaping = False
         walk_confirmed = False
+        room_scale = 1.0
         self._aim_history.append((now, self._aim_x, self._aim_y))
         self._aim_history = [item for item in self._aim_history if item[0] >= now - 2.0]
         self._pose_history.append((now, float(actual.pan), float(actual.tilt)))
+        self._zoom_history.append((now, float(actual.zoom)))
+        self._zoom_history = [item for item in self._zoom_history if item[0] >= now - 2.0]
         self._pose_history = [item for item in self._pose_history if item[0] >= now - 2.0]
         pan_span, tilt_span = frame_spans or (
             speed_model.frame_units("pan", zoom),
@@ -444,14 +491,52 @@ class SmoothPtzVelocityController:
         lookahead = max(0.0, now - observed) + _COMMAND_DELAY
         if live_bounds is not None:
             center_x, center_y = live_bounds.center
-            x_error = center_x - 0.50
-            # Vertical aim. A group is placed by its highest head, not centred:
-            # a pair zoomed out with their box centred left a band of empty
-            # stage above them (live 2026-10-25, duo mode).
-            y_target = (
-                min(0.48, _GROUP_HEADROOM + live_bounds.height / 2.0)
-                if group_tracking else 0.48
-            )
+            if live_torso is not None:
+                # Pan follows the torsos (midway between the outermost), not
+                # the box, which grows with every gesture.
+                center_x = (live_torso[0] + live_torso[1]) / 2.0
+            if live_extent is not None:
+                # Body-box framing: the torso centred, the head top at the
+                # headroom line, recomposed a little for limbs near an edge.
+                # The room is held at the largest reach of the last few
+                # seconds: following each gesture up and down moved the
+                # camera as much as the gestures it was meant to ignore.
+                # Stored relative to the body's height: in image units the
+                # reach shrinks as the lens widens, and an old, larger value
+                # held at a tighter zoom ran the lens out to its widest.
+                size = max(0.02, live_bounds.height)
+                # A body box cut by the frame misplaces the head and the
+                # reach; one such frame held for seconds zoomed out 2x.
+                if _IMAGE_EDGE < live_bounds.y and live_bounds.y + live_bounds.height < 1.0 - _IMAGE_EDGE:
+                    reach = tuple(value / size for value in _reach(center_x, live_bounds, live_extent))
+                    self._reach_history.append((now, reach))
+                self._reach_history = [
+                    item for item in self._reach_history if item[0] >= now - _ROOM_HOLD_SECONDS
+                ]
+                if self._reach_history:
+                    held = tuple(
+                        size * _quantile([item[1][k] for item in self._reach_history], _ROOM_QUANTILE)
+                        for k in range(3)
+                    )
+                else:
+                    held = (0.0, 0.0, 0.0)
+                x_target, head_line, room_scale = _limb_room(held)
+                room_scale = min(room_scale, _ROOM_MAXIMUM_SCALE)
+                # The bodies themselves must fit under the head line: a group
+                # framed on width alone ran its feet far off the bottom.
+                fit = live_bounds.height / max(0.2, 1.0 - head_line - _ROOM_EDGE)
+                room_scale = max(room_scale, fit)
+                y_target = head_line + live_bounds.height / 2.0
+            else:
+                # No pose: the box itself. A group is placed by its highest
+                # head, not centred: a pair zoomed out with their box centred
+                # left a band of empty stage above them (live 2026-10-25).
+                x_target, room_scale = 0.50, 1.0
+                y_target = (
+                    min(0.48, _GROUP_HEADROOM + live_bounds.height / 2.0)
+                    if group_tracking else 0.48
+                )
+            x_error = center_x - x_target
             y_error = center_y - y_target
             # The box is from a frame ~0.3 s old; the camera has moved since.
             # Where a still subject sits in the picture *now* (+x right,
@@ -468,6 +553,11 @@ class SmoothPtzVelocityController:
             # the honest measurement, so only a one-sided clip is pushed out.
             clipped_left = live_bounds.x <= _IMAGE_EDGE
             clipped_right = live_bounds.x + live_bounds.width >= 1.0 - _IMAGE_EDGE
+            if live_torso is not None:
+                # An arm past the edge is a framing matter (room, zoom); only
+                # a torso at the edge means the person is leaving.
+                clipped_left = live_torso[0] <= _TORSO_EDGE
+                clipped_right = live_torso[1] >= 1.0 - _TORSO_EDGE
             # For a group, a clipped member means the shot is too tight, not
             # that the group moved: forcing a hard pan toward whichever side
             # clipped just clips the other side next -- a smaller whip pan.
@@ -506,8 +596,13 @@ class SmoothPtzVelocityController:
                 # motion over that same window added back: the subject's
                 # motion as a still camera would have seen it.
                 span = observed - previous_at
-                image_vx = (center_x - self._last_live_center[0]) / span
-                image_vy = (center_y - self._last_live_center[1]) / span
+                # The lens zooms about the frame centre: a point off centre
+                # moves outward as it tightens. That is not the person
+                # moving; with the head placed near the top it read as a
+                # vertical walk and made the tilt fight every zoom.
+                grow = self._magnification(previous_at, observed, actual)
+                image_vx = (center_x - (0.5 + (self._last_live_center[0] - 0.5) * grow)) / span
+                image_vy = (center_y - (0.5 + (self._last_live_center[1] - 0.5) * grow)) / span
                 # How far the camera really moved between the two frames,
                 # from its reported position -- not from the speed model,
                 # whose error would otherwise be mistaken for the subject
@@ -534,7 +629,10 @@ class SmoothPtzVelocityController:
                 # person is near enough still for this to be the whole
                 # story; horizontally a slow walk is not, and the pursuit's
                 # look-ahead already handles pan.
-                y_error += moved_y
+                # ... and the zoom since that frame (about the frame centre).
+                reference_y = live_bounds.y if live_extent is not None else center_y
+                grow = self._magnification(observed, now, actual)
+                y_error += moved_y + (reference_y + moved_y - 0.5) * (grow - 1.0)
             # Widen rather than lose someone: a person still heading out past
             # the comfortable band is moving faster than a tight shot can
             # follow, so open the frame until they are safely inside it.
@@ -548,6 +646,9 @@ class SmoothPtzVelocityController:
             # still groups, pumping the zoom every few seconds) and must keep
             # moving outward, not merely twitch, to count.
             raw_left, raw_right = live_bounds.x, live_bounds.x + live_bounds.width
+            if live_torso is not None:
+                # Escape widening is for a person heading out, not an arm.
+                raw_left, raw_right = live_torso[0] - _TORSO_EDGE, live_torso[1] + _TORSO_EDGE
             edge_blend = 1.0 - math.exp(-elapsed / _EDGE_TIME_CONSTANT)
             edge_escape = False
             if self._last_live_edges is None:
@@ -596,9 +697,13 @@ class SmoothPtzVelocityController:
             # alone trips on box jitter and would keep the shot wide forever.
             walk_confirmed = max(abs(trusted_vx), abs(trusted_vy)) > 2.5 * _WALK_THRESHOLD
             self._settled_x = _calm_state(self._settled_x, self._calm_x, walking_now, _CALM_START_X, _CALM_STOP)
+            # A head-top line from pose is steadier than a box centre, so a
+            # head-placed shot settles closer to its headroom.
             self._settled_y = _calm_state(
                 self._settled_y, self._calm_y, walking_now,
-                max(_CALM_START_X, float(config.subject_center_deadband_y)), _CALM_STOP,
+                _HEAD_CALM_START if live_extent is not None
+                else max(_CALM_START_X, float(config.subject_center_deadband_y)),
+                _CALM_STOP,
             )
             # Only small offsets are calmed; a subject well off centre, at an
             # edge or stepping down keeps the raw, urgent error.
@@ -607,7 +712,14 @@ class SmoothPtzVelocityController:
             # A group placed by its heads drifts up the frame while the lens
             # tightens on it; follow that continuously (smoothed) instead of
             # in calm-hold nudges.
-            zooming_group = group_tracking and abs(self._zoom_delta) >= 1.0
+            if abs(self._zoom_delta) >= _ZOOM_FOLLOW_SPEED:
+                self._zoomed_at = now
+            # ... and for a moment after, so the last of it is not left in
+            # the calm band to be corrected later as a separate nudge.
+            zooming_group = (
+                (group_tracking or live_extent is not None)
+                and now - self._zoomed_at < _ZOOM_FOLLOW_SECONDS
+            )
             if zooming_group:
                 y_error = self._calm_y
             elif not walking_now and abs(y_error) < _CALM_LIMIT:
@@ -616,9 +728,15 @@ class SmoothPtzVelocityController:
                 x_error, trusted_vx, self._aim_x,
                 hold=_CENTER_TOLERANCE_X, lookahead=lookahead,
             )
+            # Head-placed framing holds the head near its line (a wide band
+            # let it drift onto the urgent headroom rule and jump); while a
+            # zoom moves it, follow outright.
+            hold_y = float(config.subject_center_deadband_y)
+            if live_extent is not None:
+                hold_y = _HEAD_HOLD if not zooming_group else 0.005
             target_y = _pursuit_axis(
                 y_error, trusted_vy, self._aim_y,
-                hold=float(config.subject_center_deadband_y), lookahead=lookahead,
+                hold=hold_y, lookahead=lookahead,
             )
             # Headroom is not a centring preference: a head at the top edge
             # (someone standing back up, a tall subject) is cut off however
@@ -757,6 +875,24 @@ class SmoothPtzVelocityController:
         if live_bounds is None and (target_zoom > 0 or not lost):
             # No box: never tighten, and past the lost-person bound hold.
             target_zoom = 0.0
+        # Limbs near an edge: widen just enough to give them room, and stay
+        # at most that tight while they are out and ROOM_HOLD after.
+        if room_scale > 1.02:
+            room_zoom = _zoom_for_scale(actual.zoom, room_scale)
+            if self._room_ceiling is None or now >= self._room_until:
+                self._room_ceiling = room_zoom
+            else:
+                self._room_ceiling = min(self._room_ceiling, room_zoom)
+            self._room_until = now + _ROOM_HOLD_SECONDS
+            gap = actual.zoom - room_zoom
+            if gap > int(config.zoom_deadband_units):
+                ramp = min(1.0, gap / 300.0)
+                target_zoom = min(
+                    target_zoom,
+                    -(2.0 + ramp * (float(config.continuous_zoom_max_speed) - 2.0)),
+                )
+        elif now >= self._room_until:
+            self._room_ceiling = None
         if escaping:
             if self._escape_floor is None or now - self._escaped_at > 3.0:
                 # Bound an escape episode to about 1.5x the field of view it
@@ -776,7 +912,12 @@ class SmoothPtzVelocityController:
         if group_tracking:
             self._zoom_ceiling = None
         walking = max(abs(self._world_vx), abs(self._world_vy)) > 2.5 * _WALK_THRESHOLD
-        if walk_confirmed or escaping or live_bounds is None:
+        # Restless: walking, escaping, or gone for more than a moment. A box
+        # missing every few decisions (a small, wide-shot person) is not;
+        # counting it kept the lens at its widest for nearly a minute.
+        if live_bounds is not None:
+            self._present_at = now
+        if walk_confirmed or escaping or now - self._present_at > _ABSENT_RESTLESS_SECONDS:
             self._restless_at = now
         if self._zoom_ceiling is not None and now - self._restless_at >= _ZOOM_IN_SETTLE_SECONDS:
             self._zoom_ceiling += _ZOOM_CEILING_RELAX * elapsed
@@ -793,6 +934,8 @@ class SmoothPtzVelocityController:
         ) - int(config.zoom_deadband_units)
         if self._zoom_ceiling is not None:
             tighten_limit = min(tighten_limit, self._zoom_ceiling)
+        if self._room_ceiling is not None:
+            tighten_limit = min(tighten_limit, self._room_ceiling)
         if now < self._escape_until and (
             self._escape_floor is None or actual.zoom > self._escape_floor
         ):
@@ -801,8 +944,9 @@ class SmoothPtzVelocityController:
             # Someone is about to leave the shot: start widening at once.
             self._zoom_delta = min(self._zoom_delta, target_zoom)
         elif target_zoom > 0 and live_bounds is not None and (
-            live_bounds.x < _TIGHTEN_EDGE_MARGIN
-            or live_bounds.x + live_bounds.width > 1.0 - _TIGHTEN_EDGE_MARGIN
+            (live_extent or live_bounds).x < _TIGHTEN_EDGE_MARGIN
+            or (live_extent or live_bounds).x + (live_extent or live_bounds).width
+            > 1.0 - _TIGHTEN_EDGE_MARGIN
         ):
             # Tightening into the side edges is the zoom hunt seen live with a
             # pair: fill to the edge, touch it, widen, tighten again.
@@ -846,6 +990,24 @@ class SmoothPtzVelocityController:
             tilt=_aw_speed(self._tilt_delta),
             zoom=_aw_speed(self._zoom_delta),
         )
+
+    def _magnification(self, start: float, end: float, actual: PtzMotorPose) -> float:
+        """How much the picture grew between two moments (zoom only)."""
+
+        def zoom_at(moment: float) -> float:
+            history = self._zoom_history
+            if not history or moment >= history[-1][0]:
+                return float(actual.zoom)
+            if moment <= history[0][0]:
+                return history[0][1]
+            for (t0, z0), (t1, z1) in zip(history, history[1:]):
+                if t0 <= moment <= t1:
+                    return z0 + (z1 - z0) * (moment - t0) / max(1e-6, t1 - t0)
+            return float(actual.zoom)
+
+        before = speed_model.frame_units("tilt", zoom_at(start))
+        after = speed_model.frame_units("tilt", zoom_at(end))
+        return before / max(1e-6, after)
 
     def _pose_at(self, moment: float, actual: PtzMotorPose) -> tuple[float, float]:
         history = self._pose_history
@@ -1115,3 +1277,59 @@ def _aw_speed(delta: float) -> int:
     if selected == 0:
         return 50
     return max(1, min(99, 50 + selected))
+
+
+def _reach(center: float, body: NormalizedRect, extent: NormalizedRect) -> tuple[float, float, float]:
+    """How far the limbs reach above the head and beyond the torso centre."""
+    return (
+        max(0.0, body.y - extent.y),
+        max(0.0, center - extent.x),
+        max(0.0, extent.x + extent.width - center),
+    )
+
+
+def _limb_room(reach: tuple[float, float, float]) -> tuple[float, float, float]:
+    """(x target, head line, zoom-out factor) leaving the limbs room.
+
+    Worked in body terms -- how far the hands reach beyond the body box --
+    so the recomposition does not fade as the camera moves (which would
+    oscillate). Up to COMPOSE_LIMIT of the frame comes from pan or tilt;
+    the rest is a zoom-out factor (>= 1) that shrinks the reach to fit.
+    """
+
+    reach_up, reach_left, reach_right = reach
+    # Vertical: the hand must stay ROOM_EDGE below the top.
+    head_line = min(_HEADROOM + _COMPOSE_LIMIT, max(_HEADROOM, _ROOM_EDGE + reach_up))
+    factors = [1.0]
+    if reach_up > head_line - _ROOM_EDGE:
+        factors.append(reach_up / max(1e-3, head_line - _ROOM_EDGE))
+    # Horizontal: shift away from the reaching side, at most COMPOSE_LIMIT.
+    low = _ROOM_EDGE + reach_left
+    high = 1.0 - _ROOM_EDGE - reach_right
+    target = 0.50 if low <= 0.50 <= high else (low if 0.50 < low else high)
+    if low <= high:
+        target = min(high, max(low, target))
+    target = min(0.50 + _COMPOSE_LIMIT, max(0.50 - _COMPOSE_LIMIT, target))
+    if reach_left > target - _ROOM_EDGE:
+        factors.append(reach_left / max(1e-3, target - _ROOM_EDGE))
+    if reach_right > 1.0 - _ROOM_EDGE - target:
+        factors.append(reach_right / max(1e-3, 1.0 - _ROOM_EDGE - target))
+    return target, head_line, max(factors)
+
+
+def _zoom_for_scale(zoom: int, scale: float) -> float:
+    """The zoom whose field of view is ``scale`` times wider than ``zoom``'s."""
+
+    wanted = speed_model.frame_units("tilt", zoom) * scale
+    candidate = float(zoom)
+    while candidate > _WIDEST_ZOOM and speed_model.frame_units("tilt", candidate) < wanted:
+        candidate -= 5.0
+    return max(float(_WIDEST_ZOOM), candidate)
+
+
+_WIDEST_ZOOM = 1365
+
+
+def _quantile(values: list[float], q: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(q * len(ordered)))]

@@ -17,6 +17,7 @@ from production_hub.tracking.framing import (
     FramingState,
 )
 from production_hub.tracking.models import (
+    body_box,
     NormalizedRect,
     SubjectReferenceTarget,
     TrackedSubject,
@@ -138,6 +139,7 @@ class PtzAutomationService:
         self.motion_easing_enabled = False
         self.tracking_refinements_enabled = False
         self._last_velocity_command = PtzVelocityCommand()
+        self._last_podium_framing = False
         self._last_velocity_sent = 0.0
         self._consecutive_cycle_errors = 0
         self._last_tracking_source = ""
@@ -692,6 +694,12 @@ class PtzAutomationService:
         ptz_snapshot = self.video.tracking.snapshot(VideoSourceKey.PTZ)
         if armed and actual is not None and self.tracking_refinements_enabled:
             ptz_snapshot = self._frame_alignment.align(ptz_snapshot, geometry, actual, now)
+            if _BODY_BOXES_BEFORE_LOCK:
+                # Identity on narrow, shoulder-wide body boxes (steadier
+                # heights, no arms bridging neighbours) ...
+                ptz_snapshot = _with_body_boxes(
+                    ptz_snapshot, podium=self._last_podium_framing, full_width=False,
+                )
         relocalization = self.video.relocalization.snapshot()
         subject_targets_locked = False
         all_locked_targets_in_ptz = False
@@ -702,6 +710,7 @@ class PtzAutomationService:
         locked_audience_coasts = 0
         locked_held = 0
         verified_audience_matches = 0
+        lock_crossing = False
         if armed and config.automation.mode == "subject" and actual is not None:
             with self._lock:
                 if (
@@ -721,6 +730,19 @@ class PtzAutomationService:
                 )
             audience_snapshot = locked.audience
             ptz_snapshot = locked.ptz
+            if self.tracking_refinements_enabled and _BODY_BOXES_BEFORE_LOCK:
+                # ... framing on boxes as wide as the full box: side room
+                # includes the arms.
+                ptz_snapshot = _widened_to_extent(ptz_snapshot)
+            if self.tracking_refinements_enabled and not _BODY_BOXES_BEFORE_LOCK:
+                # Identity is decided on the detector's own boxes (what the
+                # lock's crossing checks were tuned on); framing and steering
+                # then use each person's body, the full box being the room
+                # their limbs need.
+                ptz_snapshot = _with_body_boxes(ptz_snapshot, podium=self._last_podium_framing)
+                locked_reference_targets = _body_reference_targets(
+                    locked_reference_targets, ptz_snapshot, geometry, actual,
+                )
             subject_targets_locked = locked.initialized
             locked_reference_targets = locked.reference_targets
             locked_subject_count = locked.lock_count
@@ -729,6 +751,7 @@ class PtzAutomationService:
             locked_audience_coasts = locked.audience_coasts
             locked_held = locked.held_locks
             verified_audience_matches = locked.verified_audience_matches
+            lock_crossing = locked.crossing
             all_locked_targets_in_ptz = bool(
                 locked.initialized and locked.ptz_matches == locked.lock_count
             )
@@ -745,6 +768,8 @@ class PtzAutomationService:
             locked_reference_targets=locked_reference_targets,
             two_person_portrait_enabled=self.tracking_refinements_enabled,
         )
+        # Which bottom the next body boxes use (one decision late is fine).
+        self._last_podium_framing = bool(decision.podium_framing)
         handoff_guard_reason = ""
         handoff_bounds = _reference_target_union(locked_reference_targets)
         mapped_handoff: PtzMotorPose | None = None
@@ -1024,6 +1049,11 @@ class PtzAutomationService:
                         or ptz_snapshot.last_analysis_monotonic
                         or None
                     ),
+                    live_extent=(
+                        _extent_union(ptz_snapshot) if all_locked_targets_in_ptz else None
+                    ),
+                    hold_still=lock_crossing and not all_locked_targets_in_ptz,
+                    live_torso=_torso_span(ptz_snapshot) if all_locked_targets_in_ptz else None,
                 )
             else:
                 self._send_bounded_command(
@@ -1304,6 +1334,9 @@ class PtzAutomationService:
         authority_generation: int,
         group_tracking: bool = False,
         observed_at: float | None = None,
+        live_extent: NormalizedRect | None = None,
+        hold_still: bool = False,
+        live_torso: tuple[float, float] | None = None,
     ) -> None:
         with self._lock:
             if (
@@ -1334,6 +1367,9 @@ class PtzAutomationService:
                 image_motion_scale=image_motion_scale,
                 frame_spans=frame_spans,
                 observed_at=observed_at,
+                live_extent=live_extent,
+                hold_still=hold_still,
+                live_torso=live_torso,
             )
             motion_active = self._velocity.motion_active
             previous = self._last_velocity_command
@@ -1704,6 +1740,7 @@ _FAST_PUBLISH_FPS = 20.0
 
 # Field-of-view multiple the PTZ opens to when a locked person leaves the shot.
 _HANDOFF_WIDENING = 1.6
+_BODY_BOXES_BEFORE_LOCK = True
 
 
 def _dev_framing(automation: PtzAutomationConfig) -> PtzAutomationConfig:
@@ -1742,6 +1779,82 @@ _DEV_GROUP_MAXIMUM_WIDTH = 0.80
 _DEV_GROUP_MINIMUM_WIDTH = 0.66
 
 
+def _widened_to_extent(snapshot: TrackingSnapshot) -> TrackingSnapshot:
+    """Body boxes as wide as each subject's full box (head-to-feet kept)."""
+
+    subjects = []
+    for subject in snapshot.subjects:
+        extent = subject.extent
+        if extent is None:
+            subjects.append(subject)
+            continue
+        subjects.append(replace(subject, bounds=NormalizedRect(
+            extent.x, subject.bounds.y, extent.width, subject.bounds.height,
+        )))
+    return replace(snapshot, subjects=tuple(subjects))
+
+
+def _with_body_boxes(
+    snapshot: TrackingSnapshot, *, podium: bool = False, full_width: bool = True,
+) -> TrackingSnapshot:
+    """Narrow each subject to its body box, keeping the full box as extent."""
+
+    subjects = []
+    for subject in snapshot.subjects:
+        narrowed = body_box(subject.bounds, subject.body, podium=podium, full_width=full_width)
+        if narrowed is None or narrowed.area <= 0:
+            subjects.append(subject)
+        else:
+            subjects.append(replace(subject, bounds=narrowed, extent=subject.bounds))
+    return replace(snapshot, subjects=tuple(subjects))
+
+
+def _body_reference_targets(
+    targets: tuple[SubjectReferenceTarget, ...] | None,
+    snapshot: TrackingSnapshot,
+    geometry: PtzGeometryModel,
+    actual: PtzMotorPose,
+) -> tuple[SubjectReferenceTarget, ...] | None:
+    """Size framing on each locked person's body box where the PTZ sees it."""
+
+    if not targets:
+        return targets
+    bodies = {item.track_id: item.bounds for item in snapshot.subjects if item.extent is not None}
+    sized = []
+    for target in targets:
+        body = bodies.get(target.lock_id)
+        if body is not None:
+            try:
+                target = replace(target, bounds=geometry.ptz_rect_to_reference(body, actual))
+            except ValueError:
+                pass
+        sized.append(target)
+    return tuple(sized)
+
+
+def _torso_span(snapshot: TrackingSnapshot) -> tuple[float, float] | None:
+    """Leftmost and rightmost torso centre, when every subject has one."""
+
+    xs = [item.body.torso_x for item in snapshot.subjects
+          if item.extent is not None and item.body is not None and item.body.torso_x is not None]
+    if not xs or len(xs) != len(snapshot.subjects):
+        return None
+    return min(xs), max(xs)
+
+
+def _extent_union(snapshot: TrackingSnapshot) -> NormalizedRect | None:
+    """Union of the full boxes, only when every subject has a body box."""
+
+    subjects = tuple(snapshot.subjects)
+    if not subjects or any(item.extent is None for item in subjects):
+        return None
+    left = min(item.extent.x for item in subjects)
+    top = min(item.extent.y for item in subjects)
+    right = max(item.extent.x + item.extent.width for item in subjects)
+    bottom = max(item.extent.y + item.extent.height for item in subjects)
+    return NormalizedRect(left, top, right - left, bottom - top)
+
+
 def _subject_union(snapshot: TrackingSnapshot) -> NormalizedRect | None:
     subjects = tuple(snapshot.subjects)
     if not subjects:
@@ -1750,7 +1863,9 @@ def _subject_union(snapshot: TrackingSnapshot) -> NormalizedRect | None:
     top = min(item.bounds.y for item in subjects)
     right = max(item.bounds.x + item.bounds.width for item in subjects)
     bottom = max(item.bounds.y + item.bounds.height for item in subjects)
-    return NormalizedRect(left, top, right - left, bottom - top).clamped()
+    # Not clamped: Dev body boxes reach past the frame when the shot is too
+    # tight, and framing must see that (release boxes are inside it anyway).
+    return NormalizedRect(left, top, right - left, bottom - top)
 
 
 def _reference_target_union(

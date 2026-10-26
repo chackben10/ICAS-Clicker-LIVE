@@ -31,7 +31,7 @@ import testing.harness.stage_simulation as sim  # noqa: E402
 from testing.harness.ptz_tracking import (  # noqa: E402
     build_geometry, ptz_view_box, reference_rect_to_ptz_image, run_scenario, scenario,
 )
-from production_hub.tracking.models import NormalizedRect  # noqa: E402
+from production_hub.tracking.models import BodyAnchors, NormalizedRect  # noqa: E402
 from production_hub.tracking.ptz_geometry import PtzGeometryModel, PtzMotorPose  # noqa: E402
 from production_hub.video.models import VideoSourceKey  # noqa: E402
 from production_hub.integrations.panasonic_awp import speed_model  # noqa: E402
@@ -101,6 +101,16 @@ def extract(path, arm, end):
     return frames
 
 
+UPPER_BODY = (0.12, 0.30, 0.70)  # head, shoulders, hips as fractions of an Audience box
+
+
+def _upper_body(cx, cy, w, h):
+    top = cy - h / 2
+    head, shoulders, hips = UPPER_BODY
+    return BodyAnchors(head_x=cx, head_y=top + head * h, head_top=top, shoulder_x=cx,
+                       shoulder_y=top + shoulders * h, hip_x=cx, hip_y=top + hips * h)
+
+
 def build_case(frames, name):
     first = next((f for f in frames if f[2] is not None), None)
     if first is None:
@@ -108,21 +118,32 @@ def build_case(frames, name):
     sx, sy, sw, sh = first[1][first[2]]
     scale = 0.012 / max(0.01, sw)
     t0, t1 = frames[0][0], frames[-1][0]
-    steps, index, last_speaker = [], 0, (sx, sy, sw, sh)
+    def to_sim(anchors):
+        return anchors.mapped(scale, .40 - sx * scale, scale, .57 - sy * scale)
+
+    steps, index = [], 0
+    last_speaker = ((sx, sy, sw, sh), _upper_body(sx, sy, sw, sh))
     names = {}
     for k in range(int((t1 - t0) / DT)):
         t = t0 + k * DT
         while index + 1 < len(frames) and frames[index + 1][0] <= t:
             index += 1
-        _, people, speaker = frames[index]
+        _, people, speaker = frames[index][:3]
+        extra = frames[index][3] if len(frames[index]) > 3 else {}
         people_now = []
         visible = speaker is not None
         if visible:
-            last_speaker = people[speaker]
-        cx, cy, w, h = last_speaker
+            # Rebuilt speaker (pose_paths.py): smoothed torso, real gestures.
+            rebuilt = extra.get("speaker")
+            if rebuilt is not None:
+                last_speaker = (tuple(rebuilt["box"]), BodyAnchors(**rebuilt["body"]))
+            else:
+                last_speaker = (people[speaker], _upper_body(*people[speaker]))
+        (cx, cy, w, h), anchors = last_speaker
         people_now.append(sim.StagePerson(
             "speaker", x=.40 + (cx - sx) * scale, y=.57 + (cy - sy) * scale,
             width=w * scale, height=h * scale, seen_by_ptz=visible, seen_by_audience=visible,
+            anatomy=to_sim(anchors),
         ))
         for track, (bx, by, bw, bh) in people.items():
             if track == speaker:
@@ -130,7 +151,7 @@ def build_case(frames, name):
             label = names.setdefault(track, f"by{len(names)}")
             people_now.append(sim.StagePerson(
                 label, x=.40 + (bx - sx) * scale, y=.57 + (by - sy) * scale,
-                width=bw * scale, height=bh * scale,
+                width=bw * scale, height=bh * scale, anatomy=to_sim(_upper_body(bx, by, bw, bh)),
             ))
         steps.append(tuple(people_now))
     return scenario(name, steps, initial_pose=sim.PtzMotorPose(round(46000 - .40 * 9000), round(32000 + .57 * 5200), 3450),
@@ -147,15 +168,31 @@ class Noisy:
         def g(mean, sigma):
             return self.rng.gauss(mean, sigma * self.scale)
         clone = snap.copy()
-        clone.subjects = tuple(replace(s, bounds=NormalizedRect(
-            s.bounds.x + g(0, .012), s.bounds.y + g(0, .02),
-            s.bounds.width * (1 + g(0, .05)), s.bounds.height * (1 + g(0, .06)))) for s in snap.subjects)
+        def jitter(s):
+            # Box jitter as live Vision; pose joints wobble about half as much.
+            body = None if s.body is None else s.body.mapped(1.0, g(0, .006), 1.0, g(0, .008))
+            return replace(s, bounds=NormalizedRect(
+                s.bounds.x + g(0, .012), s.bounds.y + g(0, .02),
+                s.bounds.width * (1 + g(0, .05)), s.bounds.height * (1 + g(0, .06))), body=body)
+        clone.subjects = tuple(jitter(s) for s in snap.subjects)
         video.tracking.values[VideoSourceKey.PTZ] = clone
+
+
+HEADROOM = 0.10  # head top, as a fraction of frame height from the top
+
+
+def _quantile(values, q):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(q * len(ordered)))]
 
 
 def evaluate(recording, case, trace=None):
     geometry = build_geometry()
     visible = lost = wrong = framed = wide = tight = 0
+    head_cut = limb_cut = 0
+    torso_errors, head_errors = [], []
     worst = current = 0.0
     pans, tilts, zooms = [], [], []
     steps = list(zip(recording.steps, case.all_steps))[case.warmup_steps:]
@@ -171,12 +208,20 @@ def evaluate(recording, case, trace=None):
                           "others": [round(reference_rect_to_ptz_image(p.rect, view).center[0], 3) for p in truth[1:]]})
         if not speaker.seen_by_ptz:
             continue  # occluded in reality: nobody could frame them
-        okay = box.clamped().area / max(box.area, 1e-12) >= .9 and .015 <= box.center[0] <= .985 and box.y < .8
+        # The person is in frame when their torso and head are; a hand or
+        # an arm past the edge is a framing fault, scored separately.
+        body = speaker.body.between(speaker.rect, box)
+        torso_x = body.torso_x
+        okay = .03 <= torso_x <= .97 and 0.0 <= body.head_y <= .8
         if okay:
             visible += 1; current = 0.0
+            torso_errors.append(abs(torso_x - .5))
+            head_errors.append(abs(body.head_top - HEADROOM))
+            head_cut += body.head_top < 0.0
+            limb_cut += box.y < 0.0 or box.x < 0.0 or box.x + box.width > 1.0
             # A usable shot, not merely somewhere in frame: head not cut
             # and the person neither a speck (gone wide) nor bursting out.
-            if .30 <= box.height <= 1.0 and box.y >= -.02:
+            if .30 <= box.height <= 1.1 and body.head_top >= -.01:
                 framed += 1
             elif box.height < .30:
                 wide += 1
@@ -218,7 +263,12 @@ def evaluate(recording, case, trace=None):
     total = max(1, visible + lost)
     return {
         "speaker_in_shot": visible / total, "well_framed": framed / total,
-        "too_wide": wide / total, "too_tight": tight / total, "longest_loss_s": worst,
+        "too_wide": wide / total, "too_tight": tight / total,
+        # Framing accuracy while in frame: torso off centre (frame widths),
+        # head top off the headroom target (frame heights), cut head/limbs.
+        "torso_error_p50": _quantile(torso_errors, .5), "torso_error_p90": _quantile(torso_errors, .9),
+        "head_error_p50": _quantile(head_errors, .5), "head_error_p90": _quantile(head_errors, .9),
+        "head_cut": head_cut / max(1, visible), "limb_cut": limb_cut / max(1, visible), "longest_loss_s": worst,
         "framing_someone_else_s": wrong * DT,
         "pan_rev_min": reversals(pans) / minutes, "tilt_rev_min": reversals(tilts) / minutes,
         "pan_visible_rev_min": visible_reversals("pan", pans) / minutes,
@@ -297,6 +347,9 @@ def suite(argv):
               f"worst {max(r['longest_loss_s'] for r in rows):.1f}s | "
               f"pan vis {weighted(rows, 'pan_visible_rev_min'):.1f} small {weighted(rows, 'pan_small_rev_min'):.1f} "
               f"tilt vis {weighted(rows, 'tilt_visible_rev_min'):.1f} small {weighted(rows, 'tilt_small_rev_min'):.1f} | "
+              f"torso off {weighted(rows, 'torso_error_p50'):.3f}/{weighted(rows, 'torso_error_p90'):.3f} "
+              f"head off {weighted(rows, 'head_error_p50'):.3f}/{weighted(rows, 'head_error_p90'):.3f} "
+              f"head cut {100 * weighted(rows, 'head_cut'):.0f}% limb cut {100 * weighted(rows, 'limb_cut'):.0f}% | "
               f"zoom busy {100 * weighted(rows, 'zoom_busy'):.0f}% pumps {weighted(rows, 'zoom_pumps_min'):.1f}/min")
         by_run = {}
         for r in rows:
@@ -328,7 +381,8 @@ def main(argv):
         module_name, constant = target.rsplit(".", 1)
         module = __import__(f"production_hub.tracking.{module_name}", fromlist=[constant])
         setattr(module, constant, type(getattr(module, constant))(value))
-    frames = [(t, {int(k): tuple(v) for k, v in people.items()}, speaker) for t, people, speaker in json.load(open(paths_file))]
+    frames = [(item[0], {int(k): tuple(v) for k, v in item[1].items()}, item[2], *item[3:])
+              for item in json.load(open(paths_file))]
     case, _ = build_case(frames, name)
     case = replace(case, motion_easing_enabled=dev, tracking_refinements_enabled=dev)
 

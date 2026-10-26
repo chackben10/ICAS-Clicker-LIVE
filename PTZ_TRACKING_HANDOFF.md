@@ -1,6 +1,6 @@
 # PTZ tracking: state of the work (handoff for Claude and Codex)
 
-Last updated 2026-10-25 by Claude. Read this before touching PTZ tracking.
+Last updated 2026-10-26 by Claude. Read this before touching PTZ tracking.
 
 ## Repository layout (decided by the user)
 
@@ -441,6 +441,59 @@ Tests:
 Next live check: does a pacing speaker get a steady, slightly wider shot
 without breathing? Does the duo headroom look right zoomed out? Is a wide
 shot too wide?
+
+## 2026-10-26: torso/extent framing (WIP, uncommitted-quality, not live-tested)
+
+User design: pan/tilt follow the torso and head (Vision body pose); the full
+box (arms, raised hands) only sets framing room and zoom. Podium framing
+stays region-based (a music stand shows knees/feet but should still get the
+preacher view). Smoothing/damping comes after framing is right.
+
+Done (Dev only):
+- 909882c: BodyAnchors (head, head top, shoulders, hips) on every detection,
+  through crops, the associator (learned proportions fill hidden parts),
+  re-projection, the lock and /api/camera/tracking ("body").
+- This commit:
+  - Body boxes run head top → pose feet (hips × 1.95) off the podium, or the
+    visible bottom at the podium, unclamped.
+  - The lock gets narrow (shoulder-wide) body boxes; crossings are judged on
+    the full boxes. Framing gets full-width boxes, with `extent` kept.
+  - Pan follows the torso span; escape and clipped-edge rules fire on
+    torsos, not arms.
+  - Tilt places the head top at _HEADROOM 0.10 (hold band 0.035, calm start
+    0.04).
+  - Limb room: reach is held over 4 s (80th percentile, relative to body
+    size). The camera recomposes up to 0.06, then widens (at most 1.3× per
+    decision) and holds the room ceiling for 4 s.
+  - A fit rule: the bodies must fit under the head line.
+  - Zoom-induced image motion is removed from the velocity estimate.
+  - The shot holds still while the lock withholds a match during a crossing.
+- Tools:
+  - pose_paths.py rebuilds the Sunday speakers: smoothed torso, stable height,
+    and real gestures from PTZ-video pose. Outputs are in
+    testing/benchmarks/outputs/sunday_paths/pose/.
+  - sunday_closed_loop.py gained torso/head/limb-cut metrics and --seeds.
+
+Replays, single speakers, 6 seeds, previous (909882c) → now:
+- well framed 59% → 78%; too wide 34% → 9%;
+- head error (typical / 90th pct) 0.17/0.30 → 0.03/0.09;
+- lens busy 34% → 21%; zoom pumps 2.7 → 1.9/min.
+- BUT: in frame 95% → 88%, and on someone else 16 → 133 s/seed. Almost all
+  of that is crowd run A (~30% in frame), where the tighter shot lets the lock
+  latch onto a bystander at ~25 s.
+- Limb cuts 4%, head cuts 2%. Visible tilt moves 1.2 → 1.9/min.
+- Groups slightly worse (tight 10%).
+- The E speaker isn't in the locked group (metric artefact).
+
+Open, in order:
+1. Crowd identity at tight framing (run A).
+2. Three failing tests:
+   - test_delayed_stage_walk_retains_people_and_settles[±1-3-1.5-0]: tail
+     still nudging (pan 51s);
+   - test_raised_hands_near_the_top_widen_the_shot_instead_of_cutting_them:
+     a hand 0.08 above the frame; the room rule isn't widening enough.
+3. The fast suite has not been run on this commit.
+4. The damping pass (deferred by the user).
 
 ## Debugging tools (`testing/tools/ptz_debug/`)
 

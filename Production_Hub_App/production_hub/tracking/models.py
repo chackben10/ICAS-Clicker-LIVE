@@ -139,6 +139,9 @@ class TrackedSubject:
     age_frames: int
     last_seen_monotonic: float
     body: BodyAnchors | None = None
+    # When ``bounds`` has been narrowed to the body (Dev), the original box
+    # with limbs and raised hands, for framing room.
+    extent: NormalizedRect | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,3 +188,58 @@ class TrackingSnapshot:
             subjects=tuple(self.subjects),
             active_region_names=tuple(self.active_region_names),
         )
+
+
+# Frame aspect of the PTZ camera (16:9): converts a vertical image distance
+# into the matching horizontal one.
+_ASPECT = 16.0 / 9.0
+
+
+# Head top to hips is about half a standing person's height.
+_FEET_FROM_HIPS = 1.95
+
+
+def body_box(
+    bounds: NormalizedRect, body: BodyAnchors | None, *, podium: bool = False,
+    full_width: bool = True,
+) -> NormalizedRect | None:
+    """The person sized for framing: head top to feet, as wide as the full
+    box (side room includes the arms). None when pose cannot place them.
+    Pan follows the torso (``BodyAnchors.torso_x``), not this box's centre.
+
+    Off the podium the feet come from the pose (head top to hips, doubled):
+    Vision's box flips between upper-body and full-body readings and made
+    the zoom request jump 2x. At a podium or stand the visible bottom (the
+    lectern) is the frame's bottom, as the preacher view has always been.
+
+    Pan, tilt and zoom size follow this box; the full box only sets the
+    room the limbs need (user design, 2026-10-25).
+    """
+
+    if body is None or body.head_top is None or body.torso_x is None:
+        return None
+    if body.shoulder_y is not None and body.shoulder_y > body.head_top:
+        unit = body.shoulder_y - body.head_top
+    elif body.head_y is not None and body.head_y > body.head_top:
+        unit = (body.head_y - body.head_top) * 2.4
+    else:
+        return None
+    if full_width:
+        left, right = bounds.x, bounds.x + bounds.width
+    else:
+        # Shoulder-wide around the torso: what identity matching uses, so a
+        # neighbour's outstretched arm does not make two people overlap.
+        half_width = unit / _ASPECT
+        left = max(bounds.x, body.torso_x - half_width)
+        right = min(bounds.x + bounds.width, body.torso_x + half_width)
+        if right <= left:
+            left, right = body.torso_x - half_width, body.torso_x + half_width
+    top = body.head_top
+    if not podium and body.hip_y is not None and body.hip_y > top:
+        bottom = top + _FEET_FROM_HIPS * (body.hip_y - top)
+    else:
+        bottom = max(bounds.y + bounds.height, top + 1.5 * unit)
+    # Not clamped: feet below the frame (a tight shot) or a head above it
+    # are exactly what framing must see; clamping read a person 1.5 frames
+    # tall as one who fits.
+    return NormalizedRect(left, top, right - left, bottom - top)
