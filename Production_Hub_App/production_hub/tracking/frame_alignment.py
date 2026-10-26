@@ -80,8 +80,8 @@ class PtzFrameAlignment:
             predicted = NormalizedRect(reference.x + lead_x, reference.y + lead_y,
                                        reference.width, reference.height)
             current = geometry.reference_rect_to_ptz_image(predicted, actual)
-            subjects.append(replace(subject, bounds=current))
-            unpredicted.append(replace(subject, bounds=geometry.reference_rect_to_ptz_image(reference, actual)))
+            subjects.append(_moved(subject, current))
+            unpredicted.append(_moved(subject, geometry.reference_rect_to_ptz_image(reference, actual)))
             leads.append(lead_x)
         # Predict a group only when its members move together. Independent
         # gestures or opposing movement should affect framing, not initiate
@@ -91,3 +91,12 @@ class PtzFrameAlignment:
         self.observations = {key: value for key, value in self.observations.items()
                              if now - value[0] <= 1.0}
         return replace(snapshot, subjects=tuple(subjects))
+
+
+def _moved(subject, bounds: NormalizedRect):
+    """The subject re-projected to ``bounds``, its body anchors moved with it."""
+
+    body = subject.body
+    if body is not None:
+        body = body.between(subject.bounds, bounds)
+    return replace(subject, bounds=bounds, body=body)

@@ -211,7 +211,13 @@
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_zoom_waits_for_a_walker_to_settle_and_then_tightens_slowly",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_zoom_tightens_only_as_far_as_the_tallest_recent_box_allows",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_lost_person_widens_at_once_but_only_so_far",
-        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_pair_is_placed_by_its_heads_not_centred"
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_pair_is_placed_by_its_heads_not_centred",
+        "testing/tests/unit/test_body_anchors.py::test_anchors_use_whatever_head_and_torso_joints_were_found",
+        "testing/tests/unit/test_body_anchors.py::test_merged_box_keeps_the_pose_anchors",
+        "testing/tests/unit/test_body_anchors.py::test_hidden_hips_are_estimated_so_the_torso_centre_does_not_jump",
+        "testing/tests/unit/test_body_anchors.py::test_anchors_follow_the_box_briefly_when_pose_drops_out",
+        "testing/tests/unit/test_body_anchors.py::test_reprojection_moves_the_anchors_with_the_box",
+        "testing/tests/unit/test_body_anchors.py::test_simulated_reach_grows_the_box_but_not_the_torso"
       ],
       "features": [
         "propresenter",

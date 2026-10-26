@@ -3,7 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from time import monotonic
 
-from production_hub.tracking.models import NormalizedRect, PersonCandidate, TrackedSubject
+from production_hub.tracking.models import BodyAnchors, NormalizedRect, PersonCandidate, TrackedSubject
+
+# How long remembered anchors may follow the box without a fresh pose.
+_BODY_MEMORY_SECONDS = 1.0
+# How quickly learned body proportions follow new observations.
+_PROPORTION_BLEND = 0.3
 
 
 @dataclass(slots=True)
@@ -15,6 +20,11 @@ class _Track:
     last_seen_monotonic: float
     age_frames: int = 1
     missed_frames: int = 0
+    body: BodyAnchors | None = None
+    body_seen_at: float = -1e9
+    # Learned offsets between body parts (head/shoulders/hips), so a part
+    # hidden this frame is estimated instead of the torso centre jumping.
+    proportions: dict[str, float] | None = None
 
 
 class SubjectAssociator:
@@ -51,7 +61,7 @@ class SubjectAssociator:
         self._dormant = {key: track for key, track in self._dormant.items()
                          if 0 <= observed_at - track.last_seen_monotonic <= 2.0}
         normalized = [
-            PersonCandidate(item.bounds.clamped(), max(0.0, min(1.0, item.confidence)))
+            PersonCandidate(item.bounds.clamped(), max(0.0, min(1.0, item.confidence)), item.body)
             for item in candidates
             if item.bounds.clamped().area > 0
         ]
@@ -78,7 +88,9 @@ class SubjectAssociator:
                 continue
             track = self._tracks[track_id]
             candidate = normalized[candidate_index]
+            previous_bounds = track.bounds
             track.bounds = _smoothed_bounds(track.bounds, candidate.bounds)
+            _update_body(track, candidate, previous_bounds, observed_at)
             track.confidence = _lerp(track.confidence, candidate.confidence, 0.45)
             track.last_seen_monotonic = observed_at
             track.age_frames += 1
@@ -122,6 +134,7 @@ class SubjectAssociator:
                 first_seen_monotonic=observed_at,
                 last_seen_monotonic=observed_at,
             )
+            _update_body(self._tracks[track_id], candidate, candidate.bounds, observed_at)
 
         return self.visible_subjects()
 
@@ -135,6 +148,7 @@ class SubjectAssociator:
                 selected=track.track_id in self._selected_ids,
                 age_frames=track.age_frames,
                 last_seen_monotonic=track.last_seen_monotonic,
+                body=track.body,
             )
             for track in self._tracks.values()
             # Apple Vision can omit an otherwise stable person for an isolated
@@ -184,6 +198,83 @@ class SubjectAssociator:
         self._dormant.clear()
         self._selected_ids.clear()
         self._next_id = 1
+
+
+def _update_body(
+    track: _Track, candidate: PersonCandidate, previous_bounds: NormalizedRect, observed_at: float,
+) -> None:
+    """Fold a detection's pose into the track: learn, complete, smooth."""
+
+    observed = candidate.body
+    if observed is None or not observed.observed:
+        # No pose this frame: let the last anchors follow the box briefly.
+        if track.body is not None and observed_at - track.body_seen_at <= _BODY_MEMORY_SECONDS:
+            moved = track.body.between(previous_bounds, track.bounds)
+            track.body = BodyAnchors(
+                moved.head_x, moved.head_y, moved.head_top, moved.shoulder_x, moved.shoulder_y,
+                moved.hip_x, moved.hip_y,
+                frozenset(name for name in _ALL if getattr(moved, name) is not None),
+            )
+        else:
+            track.body = None
+        return
+    proportions = track.proportions if track.proportions is not None else {}
+    _learn(proportions, observed)
+    track.proportions = proportions
+    completed = _complete(observed, proportions)
+    if track.body is not None and observed_at - track.body_seen_at <= _BODY_MEMORY_SECONDS:
+        # The same light detector-noise suppression as the box.
+        alpha = 0.6
+        values = {}
+        for name in _ALL:
+            new = getattr(completed, name)
+            old = getattr(track.body, name)
+            values[name] = new if new is None or old is None else _lerp(old, new, alpha)
+        completed = BodyAnchors(**values, estimated=completed.estimated)
+    track.body = completed
+    track.body_seen_at = observed_at
+
+
+_ALL = ("head_x", "head_y", "head_top", "shoulder_x", "shoulder_y", "hip_x", "hip_y")
+_PAIRS = {
+    # learned offset: (field, reference field)
+    "shoulder_from_hip_x": ("shoulder_x", "hip_x"),
+    "shoulder_from_hip_y": ("shoulder_y", "hip_y"),
+    "head_from_shoulder_x": ("head_x", "shoulder_x"),
+    "head_from_shoulder_y": ("head_y", "shoulder_y"),
+    "top_from_shoulder_y": ("head_top", "shoulder_y"),
+}
+
+
+def _learn(proportions: dict[str, float], body: BodyAnchors) -> None:
+    for key, (field, reference) in _PAIRS.items():
+        value, base = getattr(body, field), getattr(body, reference)
+        if value is None or base is None:
+            continue
+        offset = value - base
+        old = proportions.get(key)
+        proportions[key] = offset if old is None else _lerp(old, offset, _PROPORTION_BLEND)
+
+
+def _complete(body: BodyAnchors, proportions: dict[str, float]) -> BodyAnchors:
+    """Fill hidden parts from visible ones with this person's learned offsets."""
+
+    values = {name: getattr(body, name) for name in _ALL}
+    estimated: set[str] = set()
+
+    def fill(field: str, reference: str, key: str, sign: float) -> None:
+        if values[field] is None and values[reference] is not None and key in proportions:
+            values[field] = values[reference] + sign * proportions[key]
+            estimated.add(field)
+
+    fill("shoulder_x", "hip_x", "shoulder_from_hip_x", 1.0)
+    fill("shoulder_y", "hip_y", "shoulder_from_hip_y", 1.0)
+    fill("hip_x", "shoulder_x", "shoulder_from_hip_x", -1.0)
+    fill("hip_y", "shoulder_y", "shoulder_from_hip_y", -1.0)
+    fill("head_x", "shoulder_x", "head_from_shoulder_x", 1.0)
+    fill("head_y", "shoulder_y", "head_from_shoulder_y", 1.0)
+    fill("head_top", "shoulder_y", "top_from_shoulder_y", 1.0)
+    return BodyAnchors(**values, estimated=frozenset(estimated))
 
 
 def _lerp(start: float, end: float, alpha: float) -> float:

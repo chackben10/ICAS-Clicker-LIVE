@@ -34,6 +34,7 @@ from production_hub.core.config.models import (
     SceneRegionPoint,
 )
 from production_hub.tracking.models import (
+    BodyAnchors,
     NormalizedRect,
     TrackedSubject,
     TrackingSnapshot,
@@ -87,6 +88,22 @@ POSES: dict[str, tuple[float, float]] = {
 
 STAGE_FLOOR = 0.62
 
+# Where the body sits inside each pose's box, as fractions of the box:
+# (body height, head centre, shoulders, hips or None when hidden, torso x
+# offset from the box centre in reference units, reach above the head).
+# The boxes themselves are unchanged; this adds what body pose would see.
+ANATOMY: dict[str, tuple[float, float, float, float | None, float, float]] = {
+    "standing": (0.100, 0.06, 0.19, 0.52, 0.0, 0.0),
+    "turned_away": (0.098, 0.06, 0.19, 0.52, 0.0, 0.0),
+    "upper_body": (0.055, 0.12, 0.36, None, 0.0, 0.0),
+    "arms_spread": (0.078, 0.09, 0.27, 0.70, 0.0, 0.0),
+    "wide_gesture": (0.052, 0.12, 0.36, None, -0.019, 0.0),
+    "leaning_over_lectern": (0.048, 0.15, 0.40, None, 0.0, 0.0),
+    "raised_hand": (0.100, 0.06, 0.19, 0.52, -0.007, 0.026),
+    "crouching": (0.058, 0.10, 0.30, 0.65, 0.0, 0.0),
+    "seated": (0.062, 0.10, 0.28, 0.62, 0.0, 0.0),
+}
+
 
 @dataclass(frozen=True, slots=True)
 class WorldSubject:
@@ -100,16 +117,36 @@ class WorldSubject:
     seen_by_ptz: bool = True
     seen_by_audience: bool = True
     detector_suffix: int = 0
+    # Extra reach of the limbs beyond the pose box (left, right, up) in
+    # reference units: an arm thrown out or a hand raised. The torso does
+    # not move; the detected box grows.
+    reach: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     @property
     def rect(self) -> NormalizedRect:
         width, height = POSES[self.pose]
+        left, right, up = self.reach
         return NormalizedRect(
-            self.x - width / 2.0,
-            self.floor - height,
-            width,
-            height,
+            self.x - width / 2.0 - left,
+            self.floor - height - up,
+            width + left + right,
+            height + up,
         ).clamped()
+
+    @property
+    def body(self) -> BodyAnchors:
+        """What body pose would report, in reference coordinates."""
+
+        width, height = POSES[self.pose]
+        body_height, head, shoulders, hips, torso_dx, top_reach = ANATOMY[self.pose]
+        top = self.floor - height + top_reach
+        torso = self.x + torso_dx
+        return BodyAnchors(
+            head_x=torso, head_y=top + head * body_height, head_top=top,
+            shoulder_x=torso, shoulder_y=top + shoulders * body_height,
+            hip_x=None if hips is None else torso,
+            hip_y=None if hips is None else top + hips * body_height,
+        )
 
     def moved(self, **changes: object) -> WorldSubject:
         return replace(self, **changes)
@@ -593,19 +630,22 @@ class _TrackIds:
 
 def _detector_snapshot(
     source: VideoSourceKey,
-    observations: Sequence[tuple[int, NormalizedRect, float, int]],
+    observations: Sequence[tuple],
     now: float,
 ) -> TrackingSnapshot:
+    """(track id, box, confidence, age[, body anchors]) per detection."""
+
     subjects = tuple(
         TrackedSubject(
-            track_id=track_id,
-            bounds=bounds.clamped(),
-            confidence=confidence,
+            track_id=item[0],
+            bounds=item[1].clamped(),
+            confidence=item[2],
             selected=False,
-            age_frames=age,
+            age_frames=item[3],
             last_seen_monotonic=now,
+            body=item[4] if len(item) > 4 else None,
         )
-        for track_id, bounds, confidence, age in observations
+        for item in observations
     )
     return TrackingSnapshot(
         source=source,
@@ -654,20 +694,23 @@ def run_scenario(
 
     def observe(subjects: Sequence[WorldSubject], pose: PtzMotorPose, now: float) -> None:
         view = ptz_view_box(geometry, pose)
-        ptz_visible: list[tuple[WorldSubject, NormalizedRect]] = []
+        ptz_visible: list[tuple[WorldSubject, NormalizedRect, BodyAnchors | None]] = []
         for subject in subjects:
             if not subject.seen_by_ptz:
                 continue
             image_rect = reference_rect_to_ptz_image(subject.rect, view)
             if _visible_fraction(image_rect) < MINIMUM_VISIBLE_FRACTION:
                 continue
-            ptz_visible.append((subject, image_rect.clamped()))
+            body = getattr(subject, "body", None)
+            # Body pose reports joints in the same image as the box.
+            image_body = None if body is None else body.between(subject.rect, image_rect)
+            ptz_visible.append((subject, image_rect.clamped(), image_body))
         ptz_age = ptz_ages.observe(item[0].name for item in ptz_visible)
         video.tracking.values[VideoSourceKey.PTZ] = _detector_snapshot(
             VideoSourceKey.PTZ,
             [
-                (ptz_ids.id_for(subject), rect, subject.confidence, ptz_age[subject.name])
-                for subject, rect in ptz_visible
+                (ptz_ids.id_for(subject), rect, subject.confidence, ptz_age[subject.name], body)
+                for subject, rect, body in ptz_visible
             ],
             now,
         )
@@ -681,6 +724,7 @@ def run_scenario(
                     subject.rect,
                     subject.confidence,
                     audience_age[subject.name],
+                    getattr(subject, "body", None),
                 )
                 for subject in wide
             ],

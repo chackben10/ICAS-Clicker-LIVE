@@ -7,7 +7,7 @@ from math import hypot
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 
-from production_hub.tracking.models import NormalizedRect, PersonCandidate
+from production_hub.tracking.models import BodyAnchors, NormalizedRect, PersonCandidate
 
 
 class VisionUnavailableError(RuntimeError):
@@ -136,7 +136,9 @@ class AppleVisionPersonDetector:
                 candidates.append(PersonCandidate(rectangle, confidence))
         return sorted(candidates, key=lambda item: (item.bounds.x, item.bounds.y))
 
-    def _pose_envelopes(self, observations: Sequence[object]) -> list[NormalizedRect]:
+    def _pose_envelopes(
+        self, observations: Sequence[object],
+    ) -> list[tuple[NormalizedRect, BodyAnchors]]:
         group = getattr(
             self.Vision,
             "VNHumanBodyPoseObservationJointsGroupNameAll",
@@ -144,7 +146,7 @@ class AppleVisionPersonDetector:
         )
         if group is None:
             return []
-        envelopes: list[NormalizedRect] = []
+        envelopes: list[tuple[NormalizedRect, BodyAnchors]] = []
         for observation in observations:
             try:
                 result = observation.recognizedPointsForGroupKey_error_(group, None)
@@ -173,12 +175,49 @@ class AppleVisionPersonDetector:
                     max(ys) - min(ys) + padding_y * 2.0,
                 ).clamped()
                 if envelope.area > 0:
-                    envelopes.append(envelope)
+                    envelopes.append((envelope, body_anchors(joints)))
             except Exception:
                 # Pose enrichment is optional. Rectangle detection remains the
                 # fail-soft baseline on older macOS/Vision revisions.
                 continue
         return envelopes
+
+
+_HEAD_JOINTS = (
+    "head_joint", "left_eye_joint", "right_eye_joint", "left_ear_joint", "right_ear_joint",
+)
+
+
+def body_anchors(joints: dict[str, tuple[float, float]]) -> BodyAnchors:
+    """Head, shoulders and hips from confident pose joints (top-left origin).
+
+    The head is the mean of whichever face joints were found (a turned head
+    often has only an ear). Its top is estimated from the head-to-neck
+    distance, so a raised hand above the head never counts as headroom.
+    """
+
+    def mean(names: Sequence[str]) -> tuple[float, float] | None:
+        points = [joints[name] for name in names if name in joints]
+        if not points:
+            return None
+        return (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
+
+    head = mean(_HEAD_JOINTS)
+    shoulders = mean(("left_shoulder_1_joint", "right_shoulder_1_joint"))
+    hips = mean(("left_upLeg_joint", "right_upLeg_joint")) or mean(("root",))
+    neck = joints.get("neck_1_joint") or shoulders
+    head_top = None
+    if head is not None and neck is not None and neck[1] > head[1]:
+        head_top = head[1] - 0.75 * (neck[1] - head[1])
+    return BodyAnchors(
+        head_x=None if head is None else head[0],
+        head_y=None if head is None else head[1],
+        head_top=head_top,
+        shoulder_x=None if shoulders is None else shoulders[0],
+        shoulder_y=None if shoulders is None else shoulders[1],
+        hip_x=None if hips is None else hips[0],
+        hip_y=None if hips is None else hips[1],
+    )
 
 
 def _raised_hand_extension_points(
@@ -240,7 +279,7 @@ def _first_joint(
 
 def merge_pose_envelopes(
     candidates: Sequence[PersonCandidate],
-    envelopes: Sequence[NormalizedRect],
+    envelopes: Sequence[NormalizedRect | tuple[NormalizedRect, BodyAnchors]],
 ) -> list[PersonCandidate]:
     """Assign poses to rectangles and retain standalone pose detections.
 
@@ -251,6 +290,8 @@ def merge_pose_envelopes(
     tracking service remains the second, conservative false-positive filter.
     """
 
+    bodies = [item[1] if isinstance(item, tuple) else None for item in envelopes]
+    envelopes = [item[0] if isinstance(item, tuple) else item for item in envelopes]
     # Match against the original rectangles, globally, before expanding any
     # bounds. Expanding during nearest-neighbour assignment made the first
     # rectangle absorb neighbouring poses and progressively grow across people.
@@ -281,8 +322,9 @@ def merge_pose_envelopes(
         merged.append(PersonCandidate(
             NormalizedRect(left, top, right-left, bottom-top).clamped(),
             candidate.confidence,
+            bodies[matches[index]],
         ))
-    merged.extend(PersonCandidate(envelope, 0.50)
+    merged.extend(PersonCandidate(envelope, 0.50, bodies[index])
                   for index, envelope in enumerate(envelopes)
                   if index not in used_poses)
     return sorted(merged, key=lambda item: (item.bounds.x, item.bounds.y))

@@ -38,6 +38,18 @@ def _snapshot_payload(snapshot: TrackingSnapshot) -> dict:
                     "width": subject.bounds.width,
                     "height": subject.bounds.height,
                 },
+                # Pose anchors (head, shoulders, hips) when Vision found them;
+                # the bounds above include limbs and raised hands.
+                "body": None if subject.body is None else {
+                    "headX": subject.body.head_x,
+                    "headY": subject.body.head_y,
+                    "headTop": subject.body.head_top,
+                    "shoulderX": subject.body.shoulder_x,
+                    "shoulderY": subject.body.shoulder_y,
+                    "hipX": subject.body.hip_x,
+                    "hipY": subject.body.hip_y,
+                    "estimated": sorted(subject.body.estimated),
+                },
             }
             for subject in snapshot.subjects
         ],

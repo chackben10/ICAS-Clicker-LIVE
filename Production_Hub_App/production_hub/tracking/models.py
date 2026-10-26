@@ -60,10 +60,74 @@ class NormalizedRect:
         return math.hypot(own_x - other_x, own_y - other_y)
 
 
+_BODY_FIELDS = ("head_x", "head_y", "head_top", "shoulder_x", "shoulder_y", "hip_x", "hip_y")
+
+
+@dataclass(frozen=True, slots=True)
+class BodyAnchors:
+    """Where the person is, as opposed to where their limbs reach.
+
+    Image-normalized, top-left origin, from body-pose joints. The full box
+    (``bounds``) includes raised hands and outstretched arms and is for
+    framing room and zoom; these anchors are for pan and tilt. Any field can
+    be missing (a lectern hides the hips, a turned head hides the face);
+    ``estimated`` names the fields filled in from the person's recent
+    proportions rather than seen in this frame.
+    """
+
+    head_x: float | None = None
+    head_y: float | None = None
+    head_top: float | None = None
+    shoulder_x: float | None = None
+    shoulder_y: float | None = None
+    hip_x: float | None = None
+    hip_y: float | None = None
+    estimated: frozenset[str] = frozenset()
+
+    @property
+    def torso_x(self) -> float | None:
+        """Horizontal centre of the torso: shoulders and hips, whichever exist."""
+
+        values = [value for value in (self.shoulder_x, self.hip_x) if value is not None]
+        if values:
+            return sum(values) / len(values)
+        return self.head_x
+
+    @property
+    def observed(self) -> bool:
+        return any(
+            getattr(self, name) is not None and name not in self.estimated
+            for name in _BODY_FIELDS
+        )
+
+    def mapped(self, scale_x: float, offset_x: float, scale_y: float, offset_y: float) -> "BodyAnchors":
+        """The same anchors after an axis-aligned image transform."""
+
+        def x(value: float | None) -> float | None:
+            return None if value is None else value * scale_x + offset_x
+
+        def y(value: float | None) -> float | None:
+            return None if value is None else value * scale_y + offset_y
+
+        return BodyAnchors(
+            x(self.head_x), y(self.head_y), y(self.head_top),
+            x(self.shoulder_x), y(self.shoulder_y), x(self.hip_x), y(self.hip_y),
+            self.estimated,
+        )
+
+    def between(self, old: "NormalizedRect", new: "NormalizedRect") -> "BodyAnchors":
+        """Follow the transform that took box ``old`` to box ``new``."""
+
+        scale_x = new.width / old.width if old.width > 1e-9 else 1.0
+        scale_y = new.height / old.height if old.height > 1e-9 else 1.0
+        return self.mapped(scale_x, new.x - old.x * scale_x, scale_y, new.y - old.y * scale_y)
+
+
 @dataclass(frozen=True, slots=True)
 class PersonCandidate:
     bounds: NormalizedRect
     confidence: float
+    body: BodyAnchors | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +138,7 @@ class TrackedSubject:
     selected: bool
     age_frames: int
     last_seen_monotonic: float
+    body: BodyAnchors | None = None
 
 
 @dataclass(frozen=True, slots=True)

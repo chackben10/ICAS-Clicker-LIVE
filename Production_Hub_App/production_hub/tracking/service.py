@@ -426,15 +426,7 @@ class PersonTrackingService:
                     continue
                 for candidate in detector.detect(crop):
                     candidates.append(
-                        PersonCandidate(
-                            NormalizedRect(
-                                window.x + candidate.bounds.x * window.width,
-                                window.y + candidate.bounds.y * window.height,
-                                candidate.bounds.width * window.width,
-                                candidate.bounds.height * window.height,
-                            ).clamped(),
-                            candidate.confidence,
-                        )
+                        _from_window(candidate, window)
                     )
             return _deduplicate_candidates(candidates)
         if (
@@ -450,15 +442,7 @@ class PersonTrackingService:
                 continue
             for candidate in detector.detect(crop):
                 candidates.append(
-                    PersonCandidate(
-                        NormalizedRect(
-                            window.x + candidate.bounds.x * window.width,
-                            window.y + candidate.bounds.y * window.height,
-                            candidate.bounds.width * window.width,
-                            candidate.bounds.height * window.height,
-                        ).clamped(),
-                        candidate.confidence,
-                    )
+                    _from_window(candidate, window)
                 )
         return _deduplicate_candidates(candidates)
 
@@ -631,6 +615,22 @@ def _subject_handoff_detection_windows() -> tuple[NormalizedRect, ...]:
         NormalizedRect(0.00, 0.00, 0.40, 0.52),
         NormalizedRect(0.30, 0.00, 0.40, 0.52),
         NormalizedRect(0.60, 0.00, 0.40, 0.52),
+    )
+
+
+def _from_window(candidate: PersonCandidate, window: NormalizedRect) -> PersonCandidate:
+    """Map a detection made on a crop back to whole-frame coordinates."""
+
+    return PersonCandidate(
+        NormalizedRect(
+            window.x + candidate.bounds.x * window.width,
+            window.y + candidate.bounds.y * window.height,
+            candidate.bounds.width * window.width,
+            candidate.bounds.height * window.height,
+        ).clamped(),
+        candidate.confidence,
+        None if candidate.body is None
+        else candidate.body.mapped(window.width, window.x, window.height, window.y),
     )
 
 
