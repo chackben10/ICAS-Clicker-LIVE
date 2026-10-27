@@ -533,6 +533,77 @@ Open, in order:
    uncommitted): fast mode works; use it once its room is fitted to the
    photos.
 
+## 2026-10-27: "zoomed out too far, not properly centred" (virtual P notes)
+
+The user's notes on virtual run P (20261025-225421, 367ab75). Most of what
+they saw came from the virtual detector, which drops a preacher whose body
+is <22% visible even with head and shoulders in view. In that run the
+camera was hunting for someone who was right there. Measured instead with
+a scratch copy of fast.py that:
+- detects head-and-shoulders people;
+- runs the app's own SubjectAssociator, as the live tracking service does.
+  fast.py builds TrackedSubjects directly, so it has no hip completion and
+  no ID churn.
+A strict, user-aligned score was used alongside:
+- torso within 0.10 of centre;
+- head top within 0.07 of the 0.10 headroom line;
+- feet at 0.90 ± 0.07 when the hips show;
+- head-to-shoulder at least 0.20 of the frame in the preacher view.
+
+Fixes (Dev only):
+- **Off-podium occupancy 0.76 → 0.86.** Feet now sit at about 0.91 of the
+  frame, not 0.81.
+- **Steady stature (`_StatureMemory`).** Each person's head-to-feet height
+  is the 2 s median in camera angle, kept through a moment without hips.
+  The hip joint wandered 15-25% between frames; wider requests act at once
+  and tighter ones wait, so the noise ratcheted the shot wide.
+- **Preacher view when the legs are hidden (`_LegsVisibility`).** Hips not
+  seen where they should be in frame, for 0.6 s, trigger it, in addition to
+  the drawn podium region. The region alone said "not podium" for 8 s at
+  the pulpit.
+- **Identity boxes are always head to feet.** Only the framing is cut at
+  the lectern. The lock had learned a preacher's height from cut boxes,
+  rejected them on the floor at twice the height, and held still for 24 s
+  with them in view.
+- **Zoom-in, single person:**
+  - closes a long gap at up to the configured speed, creeping only for the
+    last 250 units;
+  - settle after walking 3 s → 2 s (a pair keeps 3 s);
+  - hold requests (≈ current zoom) and no-box recovery requests no longer
+    count toward the "tallest recent box";
+  - a change of shot kind (full body ↔ preacher view) restarts the request
+    window.
+- **Pan speed is the least-squares slope of the last 0.5 s of ground
+  position, not per-step.** At 12 Hz the torso jitter equalled a walk's
+  per-step speed, the streak kept resetting, and the camera stopped
+  mid-walk. Walking lag fell from 0.12 to 0.08 of the frame at 0.15-0.3
+  frame/s. Applied to pan only; on tilt it doubled the reversals.
+
+Results:
+- Virtual P, 6 seeds, scored to 142 s (a teleport at 143 s is a scene
+  artefact):
+  - strict OK 0.22-0.28 → 0.30-0.35;
+  - feet median 0.74 → 0.80;
+  - centring median 0.054 → 0.042;
+  - pan, tilt and zoom reversals about as before.
+  - The person's standing sprites are cropped above the feet, so the
+    virtual "feet" read high for this person.
+- Sunday replays, singles, 6 seeds, against the committed code:
+  - framed 83.2% → 86.9%; too wide 9% → 5%;
+  - in frame 92.5% → 93.1%; worst loss 75.8 s → 33.2 s;
+  - pumps 2.1 → 2.3/min; small pan reversals 4.1 → 6.8/min (sub-1% moves,
+    for the damping pass).
+  - Groups unchanged.
+- Virtual R: with both people locked, in-shot is the same as before (≈99%).
+  Every build drops one lock at ~175 s; after that a tighter single shot
+  leaves the unlocked person out.
+
+Open:
+1. Use Vision's ankle joints for the feet when they are visible; hips × 1.95
+   is a guess. Needs the virtual stage to report ankles.
+2. Lock drop at ~175 s in virtual R (every build).
+3. The damping pass.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.

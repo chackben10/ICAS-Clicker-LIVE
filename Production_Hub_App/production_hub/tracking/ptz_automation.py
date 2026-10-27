@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from production_hub.core.config.models import CameraTrackingConfig, PtzAutomationConfig
+from production_hub.integrations.panasonic_awp import speed_model
 from production_hub.tracking.frame_alignment import PtzFrameAlignment
 from production_hub.tracking.framing import (
     FramingDecision,
@@ -134,6 +135,8 @@ class PtzAutomationService:
         )
         self._velocity = SmoothPtzVelocityController()
         self._frame_alignment = PtzFrameAlignment()
+        self._stature = _StatureMemory()
+        self._legs = _LegsVisibility()
         # Runtime experiment, enabled by the source Dev launcher only. Never
         # persist it into the profile shared with the installed application.
         self.motion_easing_enabled = False
@@ -696,10 +699,11 @@ class PtzAutomationService:
             ptz_snapshot = self._frame_alignment.align(ptz_snapshot, geometry, actual, now)
             if _BODY_BOXES_BEFORE_LOCK:
                 # Identity on narrow, shoulder-wide body boxes (steadier
-                # heights, no arms bridging neighbours) ...
-                ptz_snapshot = _with_body_boxes(
-                    ptz_snapshot, podium=self._last_podium_framing, full_width=False,
-                )
+                # heights, no arms bridging neighbours), always head to
+                # feet: a lock that learned a preacher's height cut at the
+                # lectern rejected them, twice as tall, on the floor (virtual
+                # 10-25 P: held still for 24 s with them in view) ...
+                ptz_snapshot = _with_body_boxes(ptz_snapshot, podium=False, full_width=False)
         relocalization = self.video.relocalization.snapshot()
         subject_targets_locked = False
         all_locked_targets_in_ptz = False
@@ -711,6 +715,7 @@ class PtzAutomationService:
         locked_held = 0
         verified_audience_matches = 0
         lock_crossing = False
+        legs_hidden: bool | None = None
         if armed and config.automation.mode == "subject" and actual is not None:
             with self._lock:
                 if (
@@ -734,6 +739,12 @@ class PtzAutomationService:
                 # ... framing on boxes as wide as the full box: side room
                 # includes the arms.
                 ptz_snapshot = _widened_to_extent(ptz_snapshot)
+                legs_hidden = self._legs.update(ptz_snapshot, now)
+                podium = self._last_podium_framing if legs_hidden is None else legs_hidden
+                ptz_snapshot = self._stature.steady(ptz_snapshot, actual.zoom, now, podium=podium)
+                if podium:
+                    # ... and only the framing stops at the lectern.
+                    ptz_snapshot = _cut_at_lectern(ptz_snapshot)
             if self.tracking_refinements_enabled and not _BODY_BOXES_BEFORE_LOCK:
                 # Identity is decided on the detector's own boxes (what the
                 # lock's crossing checks were tuned on); framing and steering
@@ -767,7 +778,13 @@ class PtzAutomationService:
             subject_targets_locked=subject_targets_locked,
             locked_reference_targets=locked_reference_targets,
             two_person_portrait_enabled=self.tracking_refinements_enabled,
+            legs_hidden=legs_hidden,
         )
+        if (
+            self.tracking_refinements_enabled
+            and bool(decision.podium_framing) != self._last_podium_framing
+        ):
+            self._velocity.restart_zoom_window()
         # Which bottom the next body boxes use (one decision late is fine).
         self._last_podium_framing = bool(decision.podium_framing)
         handoff_guard_reason = ""
@@ -1774,9 +1791,129 @@ def _dev_framing(automation: PtzAutomationConfig) -> PtzAutomationConfig:
 _DEV_SUBJECT_MINIMUM = 0.60
 _DEV_SUBJECT_MAXIMUM = 0.74
 _DEV_PODIUM_HEIGHT = 0.70
-_DEV_OFF_PODIUM_HEIGHT = 0.76
+# Body box (head top to feet) plus padding: feet near 0.91 of the frame
+# under the 0.10 headroom line. At 0.76 the feet sat at ~0.81 and the user
+# saw "way too much room under the feet" (virtual 10-25 P notes).
+_DEV_OFF_PODIUM_HEIGHT = 0.86
 _DEV_GROUP_MAXIMUM_WIDTH = 0.80
 _DEV_GROUP_MINIMUM_WIDTH = 0.66
+
+
+_LEGS_SWITCH_SECONDS = 0.6
+_LEGS_IN_FRAME = 0.95
+
+
+class _LegsVisibility:
+    """Whether a lone locked person's legs are hidden (lectern, stand).
+
+    The preacher view is for a person whose legs something hides (user
+    design, 2026-10-25), in addition to the podium region drawn at
+    calibration -- which said "not podium" for 8 s of a preacher standing
+    at the pulpit (virtual 10-25 P, 58-66 s).
+    Hips seen by the pose say legs visible; hips not seen where the
+    person's proportions put them inside the frame say hidden. Hips below
+    the frame (a tight shot) say nothing. Either way it must hold for
+    SWITCH seconds: walking past a stand is not standing at one.
+    """
+
+    def __init__(self) -> None:
+        self._hidden: bool | None = None
+        self._evidence: bool | None = None
+        self._since = 0.0
+        self._track: int | None = None
+
+    def update(self, snapshot: TrackingSnapshot, now: float) -> bool | None:
+        subjects = [item for item in snapshot.subjects if item.extent is not None]
+        if len(subjects) != 1 or subjects[0].body is None:
+            return self._hidden if len(subjects) == 1 else None
+        subject = subjects[0]
+        if subject.track_id != self._track:
+            self._track, self._hidden, self._evidence = subject.track_id, None, None
+        body = subject.body
+        evidence: bool | None
+        if body.hip_y is not None and "hip_y" not in body.estimated:
+            evidence = False
+        elif (
+            body.head_top is not None
+            and "head_top" not in body.estimated
+            and (body.hip_y is None or body.hip_y < _LEGS_IN_FRAME)
+        ):
+            evidence = True
+        else:
+            evidence = None
+        if evidence is None:
+            return self._hidden
+        if evidence != self._evidence:
+            self._evidence, self._since = evidence, now
+        if self._hidden is None or (
+            evidence != self._hidden and now - self._since >= _LEGS_SWITCH_SECONDS
+        ):
+            self._hidden = evidence
+        return self._hidden
+
+
+_STATURE_WINDOW_SECONDS = 2.0
+_STATURE_MEMORY_SECONDS = 3.0
+
+
+class _StatureMemory:
+    """Each tracked person's height, head top to feet, held steady.
+
+    Off the podium the feet come from the hips, and the hip joint wanders:
+    the body box's height jumped 15-25% between frames (virtual 10-25 P).
+    A wider request acts at once while a tighter one waits, so that noise
+    ratcheted the shot wide -- feet at 0.66-0.74 of the frame for most of
+    the run. A person's height does not change that fast. Keep the median
+    of the last WINDOW, in camera angle so a zoom does not read as growth,
+    and keep it through a moment with no hips (walking past a stand):
+    what is known, estimated over time (user design, 2026-10-26).
+    """
+
+    def __init__(self) -> None:
+        self._readings: dict[int, list[tuple[float, float]]] = {}
+
+    def steady(
+        self, snapshot: TrackingSnapshot, zoom: float, now: float, *, podium: bool,
+    ) -> TrackingSnapshot:
+        span = speed_model.frame_units("tilt", zoom)
+        for key in [key for key, items in self._readings.items()
+                    if not items or now - items[-1][0] > _STATURE_MEMORY_SECONDS]:
+            del self._readings[key]
+        if podium or span <= 0:
+            # At a lectern the frame's bottom is the lectern, not the feet.
+            return snapshot
+        subjects = []
+        for subject in snapshot.subjects:
+            body = subject.body
+            if subject.extent is None or body is None or body.head_top is None:
+                subjects.append(subject)
+                continue
+            readings = self._readings.setdefault(subject.track_id, [])
+            if body.hip_y is not None and body.hip_y > body.head_top:
+                readings.append((now, subject.bounds.height * span))
+            readings[:] = [item for item in readings if item[0] >= now - _STATURE_WINDOW_SECONDS] or readings[-1:]
+            if not readings:
+                subjects.append(subject)
+                continue
+            height = sorted(value for _, value in readings)[len(readings) // 2] / span
+            bounds = subject.bounds
+            subjects.append(replace(subject, bounds=NormalizedRect(bounds.x, bounds.y, bounds.width, height)))
+        return replace(snapshot, subjects=tuple(subjects))
+
+
+def _cut_at_lectern(snapshot: TrackingSnapshot) -> TrackingSnapshot:
+    """Body boxes ending where the person is last visible (preacher view)."""
+
+    subjects = []
+    for subject in snapshot.subjects:
+        if subject.extent is None:
+            subjects.append(subject)
+            continue
+        cut = body_box(subject.extent, subject.body, podium=True)
+        subjects.append(subject if cut is None else replace(subject, bounds=NormalizedRect(
+            subject.bounds.x, cut.y, subject.bounds.width, cut.height,
+        )))
+    return replace(snapshot, subjects=tuple(subjects))
 
 
 def _widened_to_extent(snapshot: TrackingSnapshot) -> TrackingSnapshot:

@@ -22,10 +22,15 @@ _PURSUIT_MAX_TILT = 0.8
 _PURSUIT_ACCELERATION = 2.4
 _PURSUIT_BRAKING = 6.0
 _WALK_THRESHOLD = 0.06
+_WALK_HOLD = 0.01
+# Walking for the calm hold: the camera follows outright above this.
+_WALKING_NOW_FACTOR = 2.5
 _CENTER_TOLERANCE_X = 0.05
 _RECOVERY_GAIN = 1.4
 _RECOVERY_MAX_SPEED = 0.6
 _VELOCITY_TIME_CONSTANT = 0.35
+_SPEED_WINDOW = 0.5
+_SPEED_MINIMUM_SPAN = 0.2
 _IMAGE_EDGE = 0.015
 _ESCAPE_ZOOM_UNITS = 320
 _TIGHTEN_EDGE_MARGIN = 0.08
@@ -41,8 +46,14 @@ _ZOOM_STOP = 30
 # Zoom in reluctantly, out decisively, and remember (live 2026-10-25: a
 # pacing preacher made the lens pump 2700 <-> 3300 every ~5 s -- tighten,
 # a few steps trip the escape widening, the box reads short, tighten again
-# at full restore speed).
-_ZOOM_IN_SETTLE_SECONDS = 3.0
+# at full restore speed). The settle after walking was 3 s; with pose body
+# boxes the box no longer reads short, and a pacing preacher then stayed
+# wide for most of a run (virtual 10-25 P: 267 of 866 wide frames).
+# A pair still needs the long settle: one member stopping is not the
+# group stopping, and at 1 s the pair left the shot twice as often
+# (virtual 10-25 R).
+_ZOOM_IN_SETTLE_SECONDS = 2.0
+_GROUP_ZOOM_IN_SETTLE_SECONDS = 3.0
 _GROUP_HEADROOM = 0.12
 # Body-box framing (user design, 2026-10-25): the head top sits HEADROOM
 # from the top of the frame; limbs (the full box) only claim room near an
@@ -69,6 +80,10 @@ _ABSENT_RESTLESS_SECONDS = 0.5
 _LOST_ANCHOR_RELEASE = 2.0
 _ZOOM_IN_WINDOW_SECONDS = 2.5
 _ZOOM_IN_MAXIMUM_SPEED = 5.0
+_ZOOM_IN_FAST_GAP = 300.0
+_ZOOM_IN_CREEP_GAP = 250.0
+# A request within rounding of the current zoom is a hold, not a size.
+_HOLD_REQUEST_UNITS = 3
 _ZOOM_CEILING_MARGIN = 150.0
 _ZOOM_CEILING_RELAX = 8.0
 _OVERFULL_HEIGHT = 0.92
@@ -166,6 +181,7 @@ class SmoothPtzVelocityController:
         self._rate_fit = [[0.0, 0.0], [0.0, 0.0]]
         self._rate_checked_at = -1e9
         self._zoom_request: float | None = None
+        self._world_track: list[tuple[float, float, float]] = []
         self._zooming = False
         self._overfull_height: float | None = None
         # Recent zoom requests (time, zoom), when the subject last walked or
@@ -190,6 +206,13 @@ class SmoothPtzVelocityController:
         self._calm_y = 0.0
         self._settled_x = True
         self._settled_y = True
+
+    def restart_zoom_window(self) -> None:
+        """The framing changed kind (full body <-> preacher view): earlier
+        requests describe a different shot and must not hold this one back."""
+
+        self._zoom_requests = []
+        self._zoom_request = None
 
     def reset(self) -> None:
         self._last_update = None
@@ -603,6 +626,7 @@ class SmoothPtzVelocityController:
             if self._last_live_center is None or previous_at is None:
                 self._last_live_center = (center_x, center_y)
                 self._last_observed_at = observed
+                self._world_track = [(observed, 0.0, 0.0)]
             elif (
                 abs(center_x - self._last_live_center[0]) > _REDETECTION_JUMP
                 or abs(center_y - self._last_live_center[1]) > _REDETECTION_JUMP
@@ -614,6 +638,7 @@ class SmoothPtzVelocityController:
                 self._last_observed_at = observed
                 self._world_vx *= 0.5
                 self._world_vy *= 0.5
+                self._world_track = [(observed, 0.0, 0.0)]
             elif observed - previous_at > 0.02:
                 # Velocity between two real detections, with the camera's own
                 # motion over that same window added back: the subject's
@@ -635,11 +660,30 @@ class SmoothPtzVelocityController:
                 )
                 world_vx = max(-_MAXIMUM_SUBJECT_SPEED, min(_MAXIMUM_SUBJECT_SPEED, image_vx + camera_x))
                 world_vy = max(-_MAXIMUM_SUBJECT_SPEED, min(_MAXIMUM_SUBJECT_SPEED, image_vy + camera_y))
+                # Speed from where the person has been over the last
+                # SPEED_WINDOW, not from the last step: at 12 analyses a
+                # second a torso's ~0.006 jitter is +/-0.1 frame/s between
+                # two readings -- as much as a walk -- so the streak kept
+                # resetting and the camera stopped mid-walk, trailing a
+                # walker by 0.12-0.15 of the frame (virtual 10-25 P).
+                _, last_x, last_y = self._world_track[-1] if self._world_track else (0.0, 0.0, 0.0)
+                self._world_track.append((observed, last_x + world_vx * span, last_y + world_vy * span))
+                self._world_track = [
+                    item for item in self._world_track if item[0] >= observed - _SPEED_WINDOW
+                ]
+                # Horizontal only: vertically a person mostly stands still,
+                # and a steadier speed there let box jitter through as
+                # tilt moves (tilt reversals 8 -> 14 a minute).
+                fitted = _track_slope(self._world_track)
+                blend = 1.0 - math.exp(-span / _VELOCITY_TIME_CONSTANT)
+                if fitted is not None:
+                    world_vx = fitted[0]
+                    self._world_vx = world_vx
+                else:
+                    self._world_vx += (world_vx - self._world_vx) * blend
+                self._world_vy += (world_vy - self._world_vy) * blend
                 self._streak_x = _motion_streak(self._streak_x, world_vx)
                 self._streak_y = _motion_streak(self._streak_y, world_vy)
-                blend = 1.0 - math.exp(-span / _VELOCITY_TIME_CONSTANT)
-                self._world_vx += (world_vx - self._world_vx) * blend
-                self._world_vy += (world_vy - self._world_vy) * blend
                 self._last_live_center = (center_x, center_y)
                 self._last_observed_at = observed
             # Widen rather than lose someone: a person still heading out past
@@ -701,7 +745,7 @@ class SmoothPtzVelocityController:
             # gesture jitter averages out, so it releases the hold promptly.
             walking_now = max(
                 abs(trusted_vx), abs(trusted_vy), abs(self._world_vx),
-            ) > 2.5 * _WALK_THRESHOLD
+            ) > _WALKING_NOW_FACTOR * _WALK_THRESHOLD
             # A confirmed walk (consistent readings), for the zoom: raw speed
             # alone trips on box jitter and would keep the shot wide forever.
             walk_confirmed = max(abs(trusted_vx), abs(trusted_vy)) > 2.5 * _WALK_THRESHOLD
@@ -818,7 +862,7 @@ class SmoothPtzVelocityController:
         # the target wander between two modes and the lens chase it.
         # Without a box the request is the wide camera's recovery estimate,
         # not a framing wish; it must not leak into the calm request.
-        if desired.zoom != actual.zoom and live_bounds is not None:
+        if abs(desired.zoom - actual.zoom) > _HOLD_REQUEST_UNITS and live_bounds is not None:
             self._zoom_request += (desired.zoom - self._zoom_request) * blend
         zoom_gap = self._zoom_request - actual.zoom
         # A lost person widens at once; a group only when the smoothed
@@ -936,12 +980,16 @@ class SmoothPtzVelocityController:
             self._present_at = now
         if walk_confirmed or escaping or now - self._present_at > _ABSENT_RESTLESS_SECONDS:
             self._restless_at = now
-        if self._zoom_ceiling is not None and now - self._restless_at >= _ZOOM_IN_SETTLE_SECONDS:
+        settle = _GROUP_ZOOM_IN_SETTLE_SECONDS if group_tracking else _ZOOM_IN_SETTLE_SECONDS
+        if self._zoom_ceiling is not None and now - self._restless_at >= settle:
             self._zoom_ceiling += _ZOOM_CEILING_RELAX * elapsed
         # Vision's box flips between a tall and a short reading of the same
         # person; tighten only as far as the tallest recent box allows (the
         # lowest recent request), never on the average.
-        if desired.zoom != actual.zoom:
+        # Without a box the request is the recovery estimate, not a framing
+        # wish (one such request held a podium shot wide for 2.5 s); nor is
+        # a hold.
+        if abs(desired.zoom - actual.zoom) > _HOLD_REQUEST_UNITS and live_bounds is not None:
             self._zoom_requests.append((now, desired.zoom))
         self._zoom_requests = [
             item for item in self._zoom_requests if item[0] >= now - _ZOOM_IN_WINDOW_SECONDS
@@ -971,7 +1019,7 @@ class SmoothPtzVelocityController:
             # pair: fill to the edge, touch it, widen, tighten again.
             target_zoom = 0.0
         elif target_zoom > 0 and (
-            now - self._restless_at < _ZOOM_IN_SETTLE_SECONDS
+            now - self._restless_at < settle
             or actual.zoom >= tighten_limit - (_ZOOM_IN_RESUME if self._zoom_in_resting else 0.0)
         ):
             # Tightening on someone mid-stride (or just after) is what walks
@@ -982,9 +1030,23 @@ class SmoothPtzVelocityController:
             target_zoom = 0.0
             self._zoom_in_resting = True
         elif target_zoom > 0:
-            # Tighten slowly: a creeping zoom-in reads as deliberate, a quick
-            # one at telephoto as the lens breathing.
-            target_zoom = min(target_zoom, _ZOOM_IN_MAXIMUM_SPEED)
+            # Tighten slowly near the end: a creeping finish reads as
+            # deliberate, a quick one at telephoto as the lens breathing.
+            # A long way short (a preacher arriving at the lectern in a
+            # walking shot) closes at full speed first: at the creep the
+            # podium shot took ~15 s to arrive (virtual 10-25 P, 58-73 s).
+            # A group keeps the creep: tightening on a pair is what walks
+            # one of them out of the shot.
+            # The last stretch keeps the creep: arriving fast overshot and
+            # pumped back out (Sunday L).
+            far = 0.0 if group_tracking else min(
+                1.0, max(0.0, (tighten_limit - actual.zoom - _ZOOM_IN_CREEP_GAP) / _ZOOM_IN_FAST_GAP),
+            )
+            target_zoom = min(
+                target_zoom,
+                _ZOOM_IN_MAXIMUM_SPEED
+                + far * max(0.0, float(config.continuous_zoom_max_speed) - _ZOOM_IN_MAXIMUM_SPEED),
+            )
             self._zoom_in_resting = False
         maximum_change = float(config.continuous_speed_slew_per_second) * elapsed
         widening = urgent_widen and (target_zoom < 0 or self._zoom_delta < 0)
@@ -1174,6 +1236,10 @@ def _pursuit_axis(
     walking = _smoothstep((abs(world_speed) - _WALK_THRESHOLD) / _WALK_THRESHOLD)
     # Where the subject will be once this command takes effect.
     predicted = error + (world_speed - aim) * lookahead * walking
+    # The band is for a subject standing still; a walker held at its edge
+    # trailed 0.12-0.15 of the frame behind centre (virtual 10-25 P), and
+    # while the camera is already moving a correction is not seen as one.
+    hold = hold + (_WALK_HOLD - hold) * walking if hold > _WALK_HOLD else hold
     # Nothing inside the hold band (a still, centred subject never creeps);
     # full authority by twice the band.
     centring = _PURSUIT_GAIN * predicted * _smoothstep((abs(predicted) - hold) / hold)
@@ -1186,6 +1252,26 @@ def _calm_state(settled: bool, error: float, walking: bool, start: float, stop: 
     if settled:
         return abs(error) < start
     return abs(error) < stop
+
+
+def _track_slope(track: list[tuple[float, float, float]]) -> tuple[float, float] | None:
+    """Least-squares speed (x, y) of a (time, x, y) track, once it is long enough."""
+
+    if len(track) < 3 or track[-1][0] - track[0][0] < _SPEED_MINIMUM_SPAN:
+        return None
+    count = len(track)
+    mean_t = sum(item[0] for item in track) / count
+    spread = sum((item[0] - mean_t) ** 2 for item in track)
+    if spread <= 1e-9:
+        return None
+    mean_x = sum(item[1] for item in track) / count
+    mean_y = sum(item[2] for item in track) / count
+    slope_x = sum((item[0] - mean_t) * (item[1] - mean_x) for item in track) / spread
+    slope_y = sum((item[0] - mean_t) * (item[2] - mean_y) for item in track) / spread
+    return (
+        max(-_MAXIMUM_SUBJECT_SPEED, min(_MAXIMUM_SUBJECT_SPEED, slope_x)),
+        max(-_MAXIMUM_SUBJECT_SPEED, min(_MAXIMUM_SUBJECT_SPEED, slope_y)),
+    )
 
 
 def _motion_streak(streak: int, speed: float) -> int:

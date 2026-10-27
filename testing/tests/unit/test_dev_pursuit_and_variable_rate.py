@@ -248,8 +248,11 @@ def test_dev_single_subject_framing_leaves_room_and_release_is_unchanged():
             motion_easing_enabled=refined, tracking_refinements_enabled=refined,
         ))
         heights[refined] = recording.final.ptz_detections[0][3]
-    assert heights[True] < heights[False]
-    assert heights[True] <= .80
+    # Off the podium Dev frames head to feet with the feet near the bottom
+    # (user, 2026-10-26: "way too much room under the feet"), so it is no
+    # longer looser than the release there -- but never tighter.
+    assert heights[True] <= heights[False]
+    assert heights[True] <= .86
 
 
 def _noisy_still_run(count, seed):
@@ -432,7 +435,116 @@ def test_zoom_waits_for_a_walker_to_settle_and_then_tightens_slowly():
     commands, _ = _zoom_run(walk + still)
     assert all(zoom <= 50 for zoom in commands[:len(walk) + 24])  # walking, then 2 s still
     assert any(zoom > 50 for zoom in commands)                    # it does tighten in the end
-    assert max(commands) - 50 <= 5                                 # and slowly
+    assert max(commands) - 50 <= PtzAutomationConfig().continuous_zoom_max_speed
+
+
+def test_a_long_zoom_in_closes_fast_and_creeps_only_at_the_end():
+    # Virtual 10-25 P: at the creep the preacher shot took ~15 s to arrive
+    # after he reached the lectern. A pair keeps the creep throughout.
+    still = [(NormalizedRect(.44, .25, .12, .40), 3664)] * 120
+    commands, zooms = _zoom_run(still, start=2900)
+    assert max(commands) > 55
+    near = [command for command, zoom in zip(commands, zooms) if zoom >= 3664 - 60 - 250]
+    assert near and max(near) <= 55
+    group_commands, _ = _zoom_run(still, start=2900, group=True)
+    assert max(group_commands) <= 55
+
+
+def test_a_pair_waits_longer_than_one_person_before_tightening():
+    walk = [(NormalizedRect(.30 + .02 * i, .25, .12, .40), 3400) for i in range(18)]
+    still = [(NormalizedRect(.66, .25, .12, .40), 3400)] * 84
+    single, _ = _zoom_run(walk + still)
+    pair, _ = _zoom_run(walk + still, group=True)
+    first = lambda commands: next(i for i, zoom in enumerate(commands) if zoom > 50)
+    assert first(pair) - first(single) >= 10   # about a second later
+
+
+def test_hold_requests_do_not_hold_back_a_zoom_in():
+    # A request equal to the current zoom is a hold (a guard waiting), not a
+    # box size; counting it as the "tallest recent box" kept a podium shot
+    # from tightening (virtual 10-25 P, 59-62 s).
+    controller = SmoothPtzVelocityController()
+    config = PtzAutomationConfig()
+    zoom, commands = 3000, []
+    box = NormalizedRect(.44, .25, .12, .40)
+    for i in range(60):
+        wanted = zoom + 1 if i % 6 == 5 else 3400
+        command = controller.update(
+            actual=PtzMotorPose(42400, 34964, zoom), desired=PtzMotorPose(42400, 34964, wanted),
+            config=config, now=10 + i / 12, live_bounds=box, ease_motion=True, responsive_tracking=True,
+        )
+        commands.append(command.zoom)
+        zoom += round((command.zoom - 50) * 1.5)
+    assert any(command > 50 for command in commands)
+
+
+def test_a_new_kind_of_shot_does_not_wait_out_the_old_requests():
+    config = PtzAutomationConfig()
+    box = NormalizedRect(.44, .25, .12, .40)
+
+    def run(restart):
+        controller = SmoothPtzVelocityController()
+        zoom, commands = 3000, []
+        for i in range(36):
+            wanted = 2990 if i < 12 else 3600   # full body, then the preacher view
+            if restart and i == 12:
+                controller.restart_zoom_window()
+            command = controller.update(
+                actual=PtzMotorPose(42400, 34964, zoom), desired=PtzMotorPose(42400, 34964, wanted),
+                config=config, now=10 + i / 12, live_bounds=box, ease_motion=True, responsive_tracking=True,
+            )
+            commands.append(command.zoom)
+            zoom += round((command.zoom - 50) * 1.5)
+        return commands[12:]
+
+    assert any(command > 50 for command in run(True))
+    assert all(command <= 50 for command in run(False))
+
+
+def _walk_follow(seed, speed=.2, latency=.25):
+    """A speaker standing 2 s, then walking right at ``speed`` frame widths
+    a second, seen ``latency`` late with live-like torso jitter, on a camera
+    that pans as the speed model says. Returns (median distance from centre
+    over the last 5 s of the walk, decisions with the pan stopped)."""
+    import random
+    import statistics
+    from production_hub.integrations.panasonic_awp import speed_model
+
+    rng = random.Random(seed)
+    controller = SmoothPtzVelocityController()
+    config = PtzAutomationConfig()
+    zoom = 3000
+    span = speed_model.frame_units("pan", zoom)
+    pan, dt, world = 42400.0, 1 / 12, .5
+    history, errors, stops = [], [], 0
+    for step in range(round(10 / dt)):
+        now = 10 + step * dt
+        if now >= 12:
+            world += speed * dt
+        aim = -(pan - 42400.0) / span        # AW pan above 50 lowers the pan coordinate
+        history.append((now, world - aim))
+        seen = min(history, key=lambda item: abs(item[0] - (now - latency)))[1] + rng.gauss(0, .006)
+        pose = PtzMotorPose(round(pan), 34964, zoom)
+        command = controller.update(
+            actual=pose, desired=pose, config=config, now=now,
+            live_bounds=NormalizedRect(seen - .08, .10, .16, .70), ease_motion=True,
+            responsive_tracking=True, observed_at=now - latency, live_torso=(seen, seen),
+        )
+        pan -= speed_model.picture_speed("pan", command.pan - 50, zoom) * span * dt
+        if now >= 15:
+            errors.append(abs(world + (pan - 42400.0) / span - .5))
+            stops += command.pan == 50
+    return statistics.median(errors), stops
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_a_slow_walker_is_followed_without_stopping(seed):
+    # Virtual 10-25 P: at 12 analyses a second a torso's jitter swamped a
+    # walk's per-step speed; the camera stopped mid-walk and trailed the
+    # preacher by 0.12-0.15 of the frame (before: median 0.04, pan stopping).
+    error, stops = _walk_follow(seed)
+    assert error < .025
+    assert stops == 0
 
 
 def test_zoom_tightens_only_as_far_as_the_tallest_recent_box_allows():
