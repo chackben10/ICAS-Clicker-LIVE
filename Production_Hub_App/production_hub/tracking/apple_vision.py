@@ -205,6 +205,7 @@ def body_anchors(joints: dict[str, tuple[float, float]]) -> BodyAnchors:
     head = mean(_HEAD_JOINTS)
     shoulders = mean(("left_shoulder_1_joint", "right_shoulder_1_joint"))
     hips = mean(("left_upLeg_joint", "right_upLeg_joint")) or mean(("root",))
+    ankles = mean(("left_foot_joint", "right_foot_joint"))
     neck = joints.get("neck_1_joint") or shoulders
     head_top = None
     if head is not None and neck is not None and neck[1] > head[1]:
@@ -217,6 +218,8 @@ def body_anchors(joints: dict[str, tuple[float, float]]) -> BodyAnchors:
         shoulder_y=None if shoulders is None else shoulders[1],
         hip_x=None if hips is None else hips[0],
         hip_y=None if hips is None else hips[1],
+        ankle_x=None if ankles is None else ankles[0],
+        ankle_y=None if ankles is None else ankles[1],
     )
 
 

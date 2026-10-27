@@ -598,10 +598,27 @@ Results:
   Every build drops one lock at ~175 s; after that a tighter single shot
   leaves the unlocked person out.
 
+Follow-up the same day: feet from the ankles.
+- BodyAnchors gains ankle_x/ankle_y (Vision's left/right_foot_joint). The
+  virtual stage now reports them, and its sprites with feet cut off by the
+  mask are out of the cast.
+- A seen ankle places the feet at the ankle plus 6% of head-to-ankle; hips
+  × 1.95 is only the fallback.
+- On the rebuilt simulator, 3 seeds, 7222f9a → now: P feet median
+  0.78-0.81 → 0.81-0.84, centring the same; Q identical.
+- R is chaotic either way. Both builds keep both people locked 58% of the
+  run.
+- The simulator's P sprint at 143 s is real (he ran across the stage). It
+  was the Audience associator's frozen box that made it look like a
+  teleport.
+
 Open:
-1. Use Vision's ankle joints for the feet when they are visible; hips × 1.95
-   is a guess. Needs the virtual stage to report ankles.
-2. Lock drop at ~175 s in virtual R (every build).
+1. Lock drop at ~175 s in virtual R (every build): the shawl target stands
+   behind the pulpit and only her head clears it; the real camera did the
+   same.
+2. In Q and R the decision sometimes targets two PTZ subjects (a seated
+   congregant or someone standing near) -- check whether the lock admits a
+   second person it should not.
 3. The damping pass.
 
 ## Debugging tools (`testing/tools/ptz_debug/`)

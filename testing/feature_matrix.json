@@ -222,6 +222,8 @@
         "testing/tests/unit/test_body_anchors.py::test_head_sits_on_the_headroom_line",
         "testing/tests/unit/test_body_anchors.py::test_raised_hands_near_the_top_widen_the_shot_instead_of_cutting_them",
         "testing/tests/unit/test_body_anchors.py::test_body_box_spans_head_to_feet_and_the_full_width_unless_narrow",
+        "testing/tests/unit/test_body_anchors.py::test_seen_ankles_place_the_feet_instead_of_the_hip_estimate",
+        "testing/tests/unit/test_body_anchors.py::test_ankles_follow_the_box_and_the_api_reports_them",
         "testing/tests/unit/test_sunday_packed_group.py::test_speaker_in_a_packed_group_keeps_the_lock",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_a_long_zoom_in_closes_fast_and_creeps_only_at_the_end",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_a_pair_waits_longer_than_one_person_before_tightening",

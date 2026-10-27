@@ -60,7 +60,9 @@ class NormalizedRect:
         return math.hypot(own_x - other_x, own_y - other_y)
 
 
-_BODY_FIELDS = ("head_x", "head_y", "head_top", "shoulder_x", "shoulder_y", "hip_x", "hip_y")
+_BODY_FIELDS = (
+    "head_x", "head_y", "head_top", "shoulder_x", "shoulder_y", "hip_x", "hip_y", "ankle_x", "ankle_y",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +84,9 @@ class BodyAnchors:
     shoulder_y: float | None = None
     hip_x: float | None = None
     hip_y: float | None = None
+    # Vision's foot joints are the ankles.
+    ankle_x: float | None = None
+    ankle_y: float | None = None
     estimated: frozenset[str] = frozenset()
 
     @property
@@ -112,6 +117,7 @@ class BodyAnchors:
         return BodyAnchors(
             x(self.head_x), y(self.head_y), y(self.head_top),
             x(self.shoulder_x), y(self.shoulder_y), x(self.hip_x), y(self.hip_y),
+            x(self.ankle_x), y(self.ankle_y),
             self.estimated,
         )
 
@@ -197,6 +203,7 @@ _ASPECT = 16.0 / 9.0
 
 # Head top to hips is about half a standing person's height.
 _FEET_FROM_HIPS = 1.95
+_SOLE_BELOW_ANKLE = 0.06
 
 
 def body_box(
@@ -207,9 +214,9 @@ def body_box(
     box (side room includes the arms). None when pose cannot place them.
     Pan follows the torso (``BodyAnchors.torso_x``), not this box's centre.
 
-    Off the podium the feet come from the pose (head top to hips, doubled):
-    Vision's box flips between upper-body and full-body readings and made
-    the zoom request jump 2x. At a podium or stand the visible bottom (the
+    Off the podium the feet are the ankles when the pose sees them, else
+    head top to hips, doubled: Vision's box flips between upper-body and
+    full-body readings and made the zoom request jump 2x. At a podium or stand the visible bottom (the
     lectern) is the frame's bottom, as the preacher view has always been.
 
     Pan, tilt and zoom size follow this box; the full box only sets the
@@ -235,7 +242,15 @@ def body_box(
         if right <= left:
             left, right = body.torso_x - half_width, body.torso_x + half_width
     top = body.head_top
-    if not podium and body.hip_y is not None and body.hip_y > top:
+    ankle_seen = (
+        body.ankle_y is not None and "ankle_y" not in body.estimated
+        and body.ankle_y > max(top, body.hip_y if body.hip_y is not None else top)
+    )
+    if not podium and ankle_seen:
+        # Feet seen: no estimate needed. The sole is a little below the
+        # ankle joint (6% of head-to-ankle on the virtual stage's people).
+        bottom = body.ankle_y + _SOLE_BELOW_ANKLE * (body.ankle_y - top)
+    elif not podium and body.hip_y is not None and body.hip_y > top:
         bottom = top + _FEET_FROM_HIPS * (body.hip_y - top)
     else:
         bottom = max(bounds.y + bounds.height, top + 1.5 * unit)

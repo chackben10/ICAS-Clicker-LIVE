@@ -5,6 +5,9 @@ the anchors are for pan and tilt (user design, 2026-10-25).
 """
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+
 from production_hub.tracking.apple_vision import body_anchors, merge_pose_envelopes
 from production_hub.tracking.association import SubjectAssociator
 from production_hub.tracking.frame_alignment import _moved
@@ -133,3 +136,36 @@ def test_body_box_spans_head_to_feet_and_the_full_width_unless_narrow():
     assert abs(at_podium.y + at_podium.height - .60) < 1e-9   # the lectern's edge
     narrow = body_box(box, body, full_width=False)
     assert narrow.width < wide.width and abs(narrow.x + narrow.width / 2 - .5) < 1e-9
+
+
+def test_seen_ankles_place_the_feet_instead_of_the_hip_estimate():
+    # Hips x 1.95 is an average; one person's hip joint sat low enough to
+    # frame their feet 0.1 of the frame short. Vision's foot joints are
+    # the ankles, and the sole is a little below them.
+    from production_hub.tracking.models import body_box
+    joints = {"head_joint": (.5, .24), "neck_1_joint": (.5, .28),
+              "left_shoulder_1_joint": (.46, .30), "right_shoulder_1_joint": (.54, .30),
+              "left_upLeg_joint": (.47, .60), "right_upLeg_joint": (.53, .60),
+              "left_foot_joint": (.46, .88), "right_foot_joint": (.54, .90)}
+    body = body_anchors(joints)
+    assert abs(body.ankle_x - .50) < 1e-9 and abs(body.ankle_y - .89) < 1e-9
+    box = body_box(NormalizedRect(.40, .20, .20, .75), body)
+    feet = box.y + box.height
+    assert abs(feet - (.89 + .06 * (.89 - body.head_top))) < 1e-9
+    assert feet < body.head_top + 1.95 * (.60 - body.head_top)
+    # An ankle carried over from earlier frames is not a seen ankle, and
+    # the lectern view still stops at the lectern.
+    remembered = replace(body, estimated=frozenset({"ankle_x", "ankle_y"}))
+    estimate = body_box(NormalizedRect(.40, .20, .20, .75), remembered)
+    assert abs(estimate.y + estimate.height - (body.head_top + 1.95 * (.60 - body.head_top))) < 1e-9
+    lectern = body_box(NormalizedRect(.40, .20, .20, .40), body, podium=True)
+    assert abs(lectern.y + lectern.height - .60) < 1e-9
+
+
+def test_ankles_follow_the_box_and_the_api_reports_them():
+    moved = BodyAnchors(head_top=.1, ankle_x=.5, ankle_y=.9).between(
+        NormalizedRect(.4, .1, .2, .8), NormalizedRect(.5, .1, .2, .8))
+    assert abs(moved.ankle_x - .6) < 1e-9 and abs(moved.ankle_y - .9) < 1e-9
+    source = (Path(__file__).resolve().parents[3]
+              / "Production_Hub_App/production_hub/api/routes/camera_tracking.py").read_text()
+    assert '"ankleX"' in source and '"ankleY"' in source

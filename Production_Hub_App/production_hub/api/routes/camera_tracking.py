@@ -48,6 +48,8 @@ def _snapshot_payload(snapshot: TrackingSnapshot) -> dict:
                     "shoulderY": subject.body.shoulder_y,
                     "hipX": subject.body.hip_x,
                     "hipY": subject.body.hip_y,
+                    "ankleX": subject.body.ankle_x,
+                    "ankleY": subject.body.ankle_y,
                     "estimated": sorted(subject.body.estimated),
                 },
             }

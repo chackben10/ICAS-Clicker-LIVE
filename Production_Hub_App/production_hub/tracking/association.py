@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 
 from production_hub.tracking.models import BodyAnchors, NormalizedRect, PersonCandidate, TrackedSubject
@@ -210,10 +210,8 @@ def _update_body(
         # No pose this frame: let the last anchors follow the box briefly.
         if track.body is not None and observed_at - track.body_seen_at <= _BODY_MEMORY_SECONDS:
             moved = track.body.between(previous_bounds, track.bounds)
-            track.body = BodyAnchors(
-                moved.head_x, moved.head_y, moved.head_top, moved.shoulder_x, moved.shoulder_y,
-                moved.hip_x, moved.hip_y,
-                frozenset(name for name in _ALL if getattr(moved, name) is not None),
+            track.body = replace(
+                moved, estimated=frozenset(name for name in _ALL if getattr(moved, name) is not None),
             )
         else:
             track.body = None
@@ -235,7 +233,7 @@ def _update_body(
     track.body_seen_at = observed_at
 
 
-_ALL = ("head_x", "head_y", "head_top", "shoulder_x", "shoulder_y", "hip_x", "hip_y")
+_ALL = ("head_x", "head_y", "head_top", "shoulder_x", "shoulder_y", "hip_x", "hip_y", "ankle_x", "ankle_y")
 _PAIRS = {
     # learned offset: (field, reference field)
     "shoulder_from_hip_x": ("shoulder_x", "hip_x"),

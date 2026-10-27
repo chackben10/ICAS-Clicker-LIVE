@@ -1889,7 +1889,7 @@ class _StatureMemory:
                 subjects.append(subject)
                 continue
             readings = self._readings.setdefault(subject.track_id, [])
-            if body.hip_y is not None and body.hip_y > body.head_top:
+            if any(value is not None and value > body.head_top for value in (body.hip_y, body.ankle_y)):
                 readings.append((now, subject.bounds.height * span))
             readings[:] = [item for item in readings if item[0] >= now - _STATURE_WINDOW_SECONDS] or readings[-1:]
             if not readings:
