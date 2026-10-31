@@ -214,6 +214,27 @@ def test_an_id_handed_to_a_neighbour_after_one_missed_analysis_is_not_followed()
     assert speakers_id[-1] == 2
 
 
+def test_a_walker_keeps_her_id_when_her_box_lands_ahead():
+    # The shawl walking out of the pulpit at 0.2/s: her widened box landed
+    # 0.077 ahead of the prediction and she lost her own ID (virtual 10-25
+    # R, seed 1, 220 s). The same jump sideways to a standing neighbour is
+    # still someone else.
+    from types import SimpleNamespace
+    from production_hub.tracking.target_lock import _id_still_this_person
+
+    def candidate(x):
+        box = NormalizedRect(x - .02, .30, .04, .20)
+        return SimpleNamespace(subject=SimpleNamespace(bounds=box), angular_height=1000.0, reference_bounds=box)
+
+    predicted = NormalizedRect(.48, .30, .04, .20)
+    walking = SimpleNamespace(ptz_height_samples=10, ptz_reference_height=1000.0,
+                              ptz_seen_monotonic=10.0, velocity_x=.2)
+    standing = SimpleNamespace(**{**vars(walking), "velocity_x": 0.0})
+    assert _id_still_this_person(walking, candidate(.577), predicted, 10.083)
+    assert not _id_still_this_person(walking, candidate(.423), predicted, 10.083)
+    assert not _id_still_this_person(standing, candidate(.577), predicted, 10.083)
+
+
 def test_frame_span_is_continuous_across_calibration_anchors():
     # One image width read as 371 pan units instead of ~4,000 mid-sprint:
     # the 32-unit derivative step changed calibration anchor.

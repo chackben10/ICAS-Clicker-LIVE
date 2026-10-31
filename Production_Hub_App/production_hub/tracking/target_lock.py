@@ -1226,7 +1226,14 @@ def _id_still_this_person(
     if locked.ptz_seen_monotonic <= 0.0:
         return True
     unseen = max(0.0, now - locked.ptz_seen_monotonic)
-    return predicted.center_distance(candidate.reference_bounds) <= _ID_JUMP_BASE + _ID_JUMP_SPEED * unseen
+    dx = candidate.reference_bounds.center[0] - predicted.center[0]
+    dy = candidate.reference_bounds.center[1] - predicted.center[1]
+    if dx * locked.velocity_x > 0.0:
+        # Ahead along their own walk is where a walker's box lands when it
+        # widens or the speed estimate trails: the shawl walking out of the
+        # pulpit at 0.2/s lost her own ID that way (virtual 10-25 R).
+        dx = math.copysign(max(0.0, abs(dx) - abs(locked.velocity_x) * _ID_JUMP_ALONG), dx)
+    return math.hypot(dx, dy) <= _ID_JUMP_BASE + _ID_JUMP_SPEED * unseen
 
 
 def _height_consistent(
@@ -1318,6 +1325,7 @@ _REACQUIRE_TALLER = 2.4
 # 0.08 in one analysis.
 _ID_JUMP_BASE = 0.05
 _ID_JUMP_SPEED = 0.25
+_ID_JUMP_ALONG = 0.5
 _FRAME_EDGE = 0.01
 
 

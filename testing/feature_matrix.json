@@ -245,6 +245,7 @@
         "testing/tests/unit/test_dev_still_and_sprint.py::test_a_finished_sprint_widening_stops_at_once",
         "testing/tests/unit/test_dev_still_and_sprint.py::test_an_id_handed_to_a_seated_bystander_is_not_followed",
         "testing/tests/unit/test_dev_still_and_sprint.py::test_an_id_handed_to_a_neighbour_after_one_missed_analysis_is_not_followed",
+        "testing/tests/unit/test_dev_still_and_sprint.py::test_a_walker_keeps_her_id_when_her_box_lands_ahead",
         "testing/tests/unit/test_dev_still_and_sprint.py::test_frame_span_is_continuous_across_calibration_anchors",
         "testing/tests/unit/test_dev_still_and_sprint.py::test_the_same_lock_found_again_is_the_same_target"
       ],

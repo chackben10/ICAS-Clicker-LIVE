@@ -716,6 +716,19 @@ simulator session's):
 Open: the floor under a walking full-body shot; Sunday Q seed 5; the items
 above.
 
+Follow-up (simulator re-run of 2aa79c6, R seeds 1-2 worse):
+- R s1: the jump rule took the shawl's own ID as she walked out of the
+  pulpit at 0.2/s. Her widened box landed 0.077 ahead of the prediction,
+  against a 0.073 gate. Distance ahead along a walker's own motion is now
+  discounted by speed × 0.5 s (`_ID_JUMP_ALONG`); sideways or backwards is
+  unchanged. s1 82 → 98% in shot.
+- R s2 is not a regression in behaviour. Both builds retire the shawl's
+  lock behind the pulpit at ~184 s (open item 1). 32556f7 then "recovered"
+  only because its remaining lock, on the gray jacket, jumped onto the
+  shawl through a swapped PTZ ID at 196 s, the swap this change blocks
+  (the camera never switches to someone else on its own).
+- R, 8 seeds: 87.6 → 89.2% in shot. P (16 seeds) and Sunday unchanged.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.
