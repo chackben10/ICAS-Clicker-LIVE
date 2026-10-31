@@ -374,11 +374,11 @@ def test_tilt_correction_counts_camera_motion_since_the_frame(monkeypatch):
         config = PtzAutomationConfig()
         start = PtzMotorPose(42400, 34964, 3450)
         span = speed_model.frame_units("tilt", start.zoom)
+        # The frame from 10.0 s shows the head 0.3 of a frame low ...
         controller.update(actual=start, desired=start, config=config, now=10.0,
-                          live_bounds=NormalizedRect(.35, .35, .3, .3), ease_motion=True,
+                          live_bounds=NormalizedRect(.35, .63, .3, .3), ease_motion=True,
                           responsive_tracking=True, observed_at=10.0)
-        # The frame from 10.0 s shows the head 0.3 of a frame low; by 10.3 s
-        # the camera has tilted down that far already.
+        # ... and by 10.3 s the camera has tilted down that far already.
         moved = PtzMotorPose(start.pan, round(start.tilt + .3 * span), start.zoom)
         return controller.update(actual=moved, desired=moved, config=config, now=10.3,
                                  live_bounds=NormalizedRect(.35, .63, .3, .3), ease_motion=True,

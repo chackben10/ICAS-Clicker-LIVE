@@ -17,6 +17,36 @@ _PURSUIT_GAIN = 1.6
 _PURSUIT_LOOKAHEAD = 0.30
 # Seconds between sending a speed and the camera moving at it.
 _COMMAND_DELAY = 0.10
+# How far a correction runs on after the command that ends it: the command
+# delay plus the motor easing to its new speed. A still subject's correction
+# that ignored it ran a frame-age past the target and came back -- at arm
+# the head went from 0.37 to -0.10 and hunted for 8 s (virtual 10-25 P).
+_STILL_LEAD = 0.25
+# ... of the motion the camera is really making: the commanded speed eased
+# as the motor eases it. On the raw command the lead fed straight back and
+# the command alternated step to step.
+_LEAD_TIME_CONSTANT = 0.15
+# The first tilt after arming accelerates over one analysis interval.
+_FIRST_STEP = 1.0 / 12.0
+# A sprint: one person turning the camera faster than anyone walks, in pan
+# units/s (an angle, so the same at any zoom: in frames/s a brisk walk at
+# sermon zoom read as a sprint and pumped the zoom on Sunday M). Walking
+# reaches ~1,100; the preacher who ran across the front in virtual 10-25 P
+# (141 s) was 3,000-4,000, the camera's own top speed, and the half second
+# of video and motor delay alone put him out of the shot.
+_SPRINT_PAN_RATE = 1500.0
+# ... so a sprint widens at once, further and faster than an edge escape,
+_SPRINT_ZOOM_UNITS = 650
+_SPRINT_ZOOM_SPEED = 40
+# ... and is matched with the acceleration otherwise kept for braking.
+_SPRINT_ACCELERATION = 6.0
+# Lost while sprinting toward the edge: keep turning at their speed this
+# long rather than stopping dead where they left the picture.
+_COAST_SECONDS = 1.5
+_COAST_FULL_SECONDS = 0.5
+_COAST_EDGE = 0.30
+_SPRINT_STEP_WINDOW = 0.25
+_DROPOUT_KEEP_SECONDS = 0.35
 _PURSUIT_MAX_PAN = 1.2
 _PURSUIT_MAX_TILT = 0.8
 _PURSUIT_ACCELERATION = 2.4
@@ -67,6 +97,7 @@ _ROOM_QUANTILE = 0.8
 _ZOOM_FOLLOW_SECONDS = 1.0
 _ZOOM_FOLLOW_SPEED = 3.0
 _HEAD_HOLD = 0.035
+_CORRECTION_HOLD = 0.01
 _HEAD_CALM_START = 0.04
 _CLIPPED_REACH = 0.06
 _MINIMUM_OFFSET = 2
@@ -161,6 +192,14 @@ class SmoothPtzVelocityController:
         self._escape_until = 0.0
         self._escape_floor: float | None = None
         self._escaped_at = -1e9
+        # The subject's pan speed (motor units/s) while last seen sprinting
+        # toward an edge, and when; and its last few step speeds, which the
+        # half-second fit trails while a sprint is still speeding up.
+        self._coast_pan = 0.0
+        self._coast_seen_at = -1e9
+        self._recent_steps: list[tuple[float, float]] = []
+        self._escape_start_zoom = 0.0
+        self._escape_sprint_until = -1e9
         self._last_live_edges: tuple[float, float] | None = None
         self._last_observed_at: float | None = None
         # Whether the last update saw anything worth fast analysis.
@@ -204,6 +243,11 @@ class SmoothPtzVelocityController:
         # Calm hold: smoothed centring error and whether each axis is settled.
         self._calm_x = 0.0
         self._calm_y = 0.0
+        self._calm_reference: tuple[float, float] | None = None
+        self._lead_aim_x = 0.0
+        self._lead_aim_y = 0.0
+        self._first_step = True
+        self._eased_start = True
         self._settled_x = True
         self._settled_y = True
 
@@ -234,6 +278,11 @@ class SmoothPtzVelocityController:
         self._escape_until = 0.0
         self._escape_floor = None
         self._escaped_at = -1e9
+        self._coast_pan = 0.0
+        self._coast_seen_at = -1e9
+        self._recent_steps = []
+        self._escape_start_zoom = 0.0
+        self._escape_sprint_until = -1e9
         self._last_live_edges = None
         self._last_observed_at = None
         self._gain_x = 1.0
@@ -260,11 +309,23 @@ class SmoothPtzVelocityController:
         self._streak_y = 0
         self._calm_x = 0.0
         self._calm_y = 0.0
+        self._calm_reference = None
+        self._lead_aim_x = 0.0
+        self._lead_aim_y = 0.0
+        self._eased_start = True
         self._settled_x = True
         self._settled_y = True
 
     def halt(self) -> PtzVelocityCommand:
+        # Stopping the camera does not stop the person: a sprinter just lost
+        # is still worth coasting after once the automation moves again.
+        coast = (self._coast_pan, self._coast_seen_at)
         self.reset()
+        self._coast_pan, self._coast_seen_at = coast
+        # Resuming after a loss is not arming: the person is off centre and
+        # the first command may be a full one (eased, every reacquisition in
+        # a scene of frequent losses started slow; Sunday Q in shot 64->29%).
+        self._eased_start = False
         return PtzVelocityCommand()
 
     def update(
@@ -285,6 +346,7 @@ class SmoothPtzVelocityController:
         hold_still: bool = False,
         live_torso: tuple[float, float] | None = None,
     ) -> PtzVelocityCommand:
+        self._first_step = self._last_update is None and self._eased_start
         elapsed = (
             1.0 / max(1.0, float(config.decision_fps))
             if self._last_update is None
@@ -497,6 +559,7 @@ class SmoothPtzVelocityController:
 
         zoom = actual.zoom
         escaping = False
+        sprinting = False
         walk_confirmed = False
         room_scale = 1.0
         creep_x = creep_y = False
@@ -577,7 +640,8 @@ class SmoothPtzVelocityController:
             pan_then, tilt_then = self._pose_at(observed, actual)
             moved_x = (actual.pan - pan_then) / max(1.0, pan_span)
             moved_y = (tilt_then - actual.tilt) / max(1.0, tilt_span)
-            if _COMPENSATE_FRAME_AGE and abs(self._streak_y) < 4:
+            compensated_y = _COMPENSATE_FRAME_AGE and abs(self._streak_y) < 4
+            if compensated_y:
                 # Tilt on where the head is now, not where the ~0.3 s old
                 # frame shows it: add the camera's measured tilt since that
                 # frame, and its zoom (about the frame centre). Without this
@@ -627,6 +691,12 @@ class SmoothPtzVelocityController:
                 self._last_live_center = (center_x, center_y)
                 self._last_observed_at = observed
                 self._world_track = [(observed, 0.0, 0.0)]
+                coast_x = self._coast_speed(now, pan_span)
+                if coast_x is not None:
+                    # Found again mid-sprint: still running at that speed,
+                    # not standing still until two readings agree.
+                    self._world_vx = coast_x
+                    self._streak_x = 2 if coast_x > 0 else -2
             elif (
                 abs(center_x - self._last_live_center[0]) > _REDETECTION_JUMP
                 or abs(center_y - self._last_live_center[1]) > _REDETECTION_JUMP
@@ -666,6 +736,9 @@ class SmoothPtzVelocityController:
                 # two readings -- as much as a walk -- so the streak kept
                 # resetting and the camera stopped mid-walk, trailing a
                 # walker by 0.12-0.15 of the frame (virtual 10-25 P).
+                self._recent_steps = [
+                    item for item in self._recent_steps if item[0] >= observed - _SPRINT_STEP_WINDOW
+                ] + [(observed, world_vx)]
                 _, last_x, last_y = self._world_track[-1] if self._world_track else (0.0, 0.0, 0.0)
                 self._world_track.append((observed, last_x + world_vx * span, last_y + world_vy * span))
                 self._world_track = [
@@ -733,12 +806,61 @@ class SmoothPtzVelocityController:
             # above); box jitter is what moves the most. A vertical move
             # counts only after four consistent readings.
             trusted_vy = self._world_vy * min(1.0, max(0.0, abs(self._streak_y) - 2.0) / 2.0)
+            # A sprint is an escape however central they still are: there is
+            # no time to wait for the edge.
+            sprinting = not group_tracking and abs(trusted_vx) * pan_span > _SPRINT_PAN_RATE
+            escaping = escaping or sprinting
+            leaving = center_x < _COAST_EDGE if trusted_vx < 0 else center_x > 1.0 - _COAST_EDGE
+            measured = len(self._world_track) >= 3
+            episode = now - self._coast_seen_at <= _COAST_SECONDS
+            if sprinting and leaving:
+                steps = sorted(speed for _, speed in self._recent_steps)
+                latest = steps[len(steps) // 2] if steps else 0.0
+                speed = trusted_vx if latest * trusted_vx <= 0 else math.copysign(
+                    max(abs(trusted_vx), abs(latest)), trusted_vx,
+                )
+                # Aim right lowers Panasonic pan. Within one sprint keep the
+                # fastest reading: a box cut by the edge reads slow.
+                coast = -speed * pan_span
+                if episode and coast * self._coast_pan > 0 and abs(self._coast_pan) > abs(coast):
+                    coast = self._coast_pan
+                self._coast_pan = coast
+                self._coast_seen_at = now
+            elif episode and leaving and trusted_vx * self._coast_pan < 0:
+                # Still heading out at the edge, where the speed reading is
+                # poorest: the sprint goes on.
+                self._coast_seen_at = now
+            elif measured and abs(trusted_vx) * pan_span < _SPRINT_PAN_RATE / 2.0:
+                # Only a measured, clearly slower speed ends it: a moment's
+                # sighting cannot say they stopped (virtual 10-25 P, seed 3:
+                # re-seen for 0.3 s, then held 17 s behind them).
+                self._coast_seen_at = -1e9
             # Calm hold. Live, a speaker standing near centre made the camera
             # reverse every ~2.4 s by tiny steps: gestures, a phone, a lectern
             # hiding more or less of the body all move the box centre more
             # than the centring band. Smooth the error, start correcting only
             # past a wider band, and settle again close to centre.
             calm_blend = 1.0 - math.exp(-elapsed / _CALM_TIME_CONSTANT)
+            # Filter the subject, not the camera: the errors move by however
+            # far the camera turned since the last reading, and a smoothed
+            # error that had to catch up with that lagged a correction by the
+            # filter's time constant, ran it past the target and back again.
+            # Pan's error is from the analysed frame, tilt's (compensated)
+            # from now.
+            # (Only for a subject standing still on that axis: one moving
+            # with the camera is not left behind by it.)
+            reference = (pan_then, float(actual.tilt) if compensated_y else tilt_then)
+            if self._calm_reference is None:
+                # Start from the first reading, not from zero: the ramp up
+                # from zero, then shifted by the correction's own motion,
+                # read as an overshoot.
+                self._calm_x, self._calm_y = x_error, y_error
+            else:
+                if abs(self._world_vx) < _WALK_THRESHOLD:
+                    self._calm_x += (reference[0] - self._calm_reference[0]) / max(1.0, pan_span)
+                if abs(self._world_vy) < _WALK_THRESHOLD:
+                    self._calm_y += (self._calm_reference[1] - reference[1]) / max(1.0, tilt_span)
+            self._calm_reference = reference
             self._calm_x += (x_error - self._calm_x) * calm_blend
             self._calm_y += (y_error - self._calm_y) * calm_blend
             # The smoothed subject speed builds up on a real walk while
@@ -777,9 +899,12 @@ class SmoothPtzVelocityController:
                 y_error = self._calm_y
             elif not walking_now and abs(y_error) < _CALM_LIMIT:
                 y_error = 0.0 if self._settled_y else self._calm_y
+            lead_blend = 1.0 - math.exp(-elapsed / _LEAD_TIME_CONSTANT)
+            self._lead_aim_x += (self._aim_x - self._lead_aim_x) * lead_blend
+            self._lead_aim_y += (self._aim_y - self._lead_aim_y) * lead_blend
             target_x = _pursuit_axis(
                 x_error, trusted_vx, self._aim_x,
-                hold=_CENTER_TOLERANCE_X, lookahead=lookahead,
+                hold=_CENTER_TOLERANCE_X, lookahead=lookahead, lead=lookahead, in_flight=self._lead_aim_x,
             )
             # Head-placed framing holds the head near its line (a wide band
             # let it drift onto the urgent headroom rule and jump); while a
@@ -787,9 +912,15 @@ class SmoothPtzVelocityController:
             hold_y = float(config.subject_center_deadband_y)
             if live_extent is not None:
                 hold_y = _HEAD_HOLD if not zooming_group else 0.005
+                if not self._settled_y and not walking_now:
+                    # A correction once started finishes at the line: held
+                    # at the band's edge it stopped 0.035 short, and the
+                    # next small drift started another.
+                    hold_y = min(hold_y, _CORRECTION_HOLD)
             target_y = _pursuit_axis(
                 y_error, trusted_vy, self._aim_y,
                 hold=hold_y, lookahead=lookahead,
+                lead=_STILL_LEAD if compensated_y else lookahead, in_flight=self._lead_aim_y,
             )
             # Near centre and nobody walking: a correction too slow to see
             # never finishes either -- it crawls at speed 1 for seconds.
@@ -809,11 +940,17 @@ class SmoothPtzVelocityController:
             # Recovery from the wide camera has only a motor-space target.
             # Panasonic pan rises when the aim moves left and tilt rises when
             # it moves down, so convert the motor error into picture terms.
-            self._last_live_center = None
-            self._last_live_edges = None
-            self._last_observed_at = None
-            self._world_vx = 0.0
-            self._world_vy = 0.0
+            if now - self._present_at > _DROPOUT_KEEP_SECONDS:
+                self._last_live_center = None
+                self._last_live_edges = None
+                self._last_observed_at = None
+                self._calm_reference = None
+                self._world_vx = 0.0
+                self._world_vy = 0.0
+            # else: a missed analysis or two is not a new person. Forgetting
+            # their speed at every dropout, a sprinter detected every other
+            # frame at the edge never read as moving (virtual 10-25 P,
+            # seed 9).
             pan_error = desired.pan - actual.pan
             tilt_error = desired.tilt - actual.tilt
             target_x = (
@@ -824,9 +961,17 @@ class SmoothPtzVelocityController:
                 0.0 if abs(tilt_error) <= int(config.tilt_deadband_units)
                 else _RECOVERY_GAIN * tilt_error / max(1.0, tilt_span)
             )
-            # The wide camera's estimate is coarse; full speed on it is what
-            # whipped the live camera past people at telephoto.
-            target_x = max(-_RECOVERY_MAX_SPEED, min(_RECOVERY_MAX_SPEED, target_x))
+            coast_x = self._coast_speed(now, pan_span)
+            if coast_x is not None:
+                # Just lost a sprinter: their own speed, unless the wide
+                # camera already sees them further on.
+                sprinting = True
+                if target_x * coast_x <= 0.0 or abs(target_x) < abs(coast_x):
+                    target_x = coast_x
+            else:
+                # The wide camera's estimate is coarse; full speed on it is
+                # what whipped the live camera past people at telephoto.
+                target_x = max(-_RECOVERY_MAX_SPEED, min(_RECOVERY_MAX_SPEED, target_x))
             target_y = max(-_RECOVERY_MAX_SPEED, min(_RECOVERY_MAX_SPEED, target_y))
         self._gain_x, self._last_target_x = _adapt_gain(self._gain_x, self._last_target_x, target_x, elapsed)
         self._gain_y, self._last_target_y = _adapt_gain(self._gain_y, self._last_target_y, target_y, elapsed)
@@ -834,8 +979,19 @@ class SmoothPtzVelocityController:
         target_y *= self._gain_y
         target_x = max(-_PURSUIT_MAX_PAN, min(_PURSUIT_MAX_PAN, target_x))
         target_y = max(-_PURSUIT_MAX_TILT, min(_PURSUIT_MAX_TILT, target_y))
-        self._aim_x = _ramp(self._aim_x, target_x, elapsed)
-        self._aim_y = _ramp(self._aim_y, target_y, elapsed)
+        self._aim_x = _ramp(
+            self._aim_x, target_x, elapsed, _SPRINT_ACCELERATION if sprinting else _PURSUIT_ACCELERATION,
+        )
+        if self._coast_seen_at == now and self._aim_x * self._coast_pan < 0:
+            # Leaving the picture with the camera turning after them as fast
+            # as this: they are at least that fast. The fitted speed trails a
+            # sprint; coasting at it lost a preacher running at twice it
+            # (virtual 10-25 P, seeds 13 and 15).
+            self._coast_pan = math.copysign(max(abs(self._coast_pan), abs(self._aim_x) * pan_span), self._coast_pan)
+        # The first tilt after arming eases in like any other; it used to
+        # take the whole quarter second since arming as its acceleration
+        # step, a lurch to 0.45 frames/s (virtual 10-25 P at arm).
+        self._aim_y = _ramp(self._aim_y, target_y, min(elapsed, _FIRST_STEP) if self._first_step else elapsed)
         # Aim right is a positive AW pan offset; aim down is a negative tilt
         # one. Divide by the measured correction so the picture really moves
         # at the aim speed.
@@ -959,6 +1115,7 @@ class SmoothPtzVelocityController:
                 # Bound an escape episode to about 1.5x the field of view it
                 # started from, however many times it re-triggers.
                 self._escape_floor = actual.zoom - _ESCAPE_ZOOM_UNITS
+                self._escape_start_zoom = actual.zoom
                 # That zoom was too tight for how this person moves: do not
                 # tighten back to it until they have been calm a while. A
                 # group that split and regrouped is a different story; it
@@ -968,6 +1125,11 @@ class SmoothPtzVelocityController:
                     self._zoom_ceiling = (
                         ceiling if self._zoom_ceiling is None else min(self._zoom_ceiling, ceiling)
                     )
+            if sprinting:
+                # About 2x the field of view: the half second the camera
+                # trails a sprinter by is most of a tight frame.
+                self._escape_floor = min(self._escape_floor, self._escape_start_zoom - _SPRINT_ZOOM_UNITS)
+                self._escape_sprint_until = now + 0.4
             self._escape_until = now + 0.4
             self._escaped_at = now
         if group_tracking:
@@ -1007,7 +1169,11 @@ class SmoothPtzVelocityController:
             self._escape_floor is None or actual.zoom > self._escape_floor
         ):
             urgent_widen = True
-            target_zoom = -float(config.group_zoom_out_max_speed)
+            target_zoom = -float(
+                max(config.group_zoom_out_max_speed, _SPRINT_ZOOM_SPEED)
+                if now < self._escape_sprint_until
+                else config.group_zoom_out_max_speed
+            )
             # Someone is about to leave the shot: start widening at once.
             self._zoom_delta = min(self._zoom_delta, target_zoom)
         elif target_zoom > 0 and live_bounds is not None and (
@@ -1052,6 +1218,13 @@ class SmoothPtzVelocityController:
         widening = urgent_widen and (target_zoom < 0 or self._zoom_delta < 0)
         if widening and target_zoom == 0:
             self._zoom_delta = 0.0
+        elif self._zoom_delta < -float(config.group_zoom_out_max_speed) and target_zoom >= 0:
+            # A sprint's widening, faster than any escape, stops as soon as
+            # nothing asks for it: eased out at the framing rate it ran on
+            # for seconds, taking its 2x widening from zoom 3600 to 1800
+            # (virtual 10-25 P, seed 2, 76 s). An ordinary escape keeps its
+            # ease-out, which is what finds people again (Sunday Q).
+            self._zoom_delta = 0.0
         else:
             self._zoom_delta = _slew(
                 self._zoom_delta,
@@ -1070,6 +1243,59 @@ class SmoothPtzVelocityController:
             or max(abs(self._world_vx), abs(self._world_vy)) > _WALK_THRESHOLD
             or abs(live_bounds.center[0] - 0.5) > 0.25
         )
+        return PtzVelocityCommand(
+            pan=_aw_speed(self._pan_delta),
+            tilt=_aw_speed(self._tilt_delta),
+            zoom=_aw_speed(self._zoom_delta),
+        )
+
+    def _coast_speed(self, now: float, pan_span: float) -> float | None:
+        """Picture speed (+x right) to keep after a sprinter just lost."""
+
+        unseen = now - self._coast_seen_at
+        if unseen > _COAST_SECONDS or not self._coast_pan:
+            return None
+        # A sprint ends, and unseen there is no telling when: at full speed
+        # throughout, the camera ran 2,700 units past a preacher who had
+        # stopped while the lock was still confirming him (virtual 10-25 P,
+        # seed 0, 143 s).
+        fade = 1.0 - max(0.0, unseen - _COAST_FULL_SECONDS) / (_COAST_SECONDS - _COAST_FULL_SECONDS)
+        return -self._coast_pan * fade / max(1.0, pan_span)
+
+    def coast(
+        self, *, actual: PtzMotorPose, config: Any, now: float,
+        frame_spans: tuple[float, float] | None = None,
+    ) -> PtzVelocityCommand | None:
+        """Keep turning after a sprinter who just left the picture, widening.
+
+        None once there is nothing to coast on; the caller then holds.
+        Stopping where they left was a stop a frame-width behind them, with
+        the wide camera's identity the only way back (virtual 10-25 P: lost
+        for 3-20 s at 141 s; the operator's camera kept them in shot).
+        """
+
+        zoom = actual.zoom
+        pan_span = frame_spans[0] if frame_spans else speed_model.frame_units("pan", zoom)
+        target_x = self._coast_speed(now, pan_span)
+        if target_x is None:
+            return None
+        elapsed = (
+            _FIRST_STEP if self._last_update is None
+            else max(0.04, min(0.50, now - self._last_update))
+        )
+        self._last_update = now
+        self._aim_x = _ramp(self._aim_x, target_x, elapsed, _SPRINT_ACCELERATION)
+        self._aim_y = _ramp(self._aim_y, 0.0, elapsed)
+        gain_pan, gain_tilt = self._rate_gain
+        self._pan_delta = speed_model.offset_for_picture_speed("pan", self._aim_x / gain_pan, zoom)
+        self._tilt_delta = speed_model.offset_for_picture_speed("tilt", -self._aim_y / gain_tilt, zoom)
+        floor = self._escape_floor if self._escape_floor is not None else zoom - _SPRINT_ZOOM_UNITS
+        target_zoom = -float(_SPRINT_ZOOM_SPEED) if zoom > floor else 0.0
+        self._zoom_delta = _slew(
+            self._zoom_delta, target_zoom,
+            max(1.0, float(config.continuous_speed_slew_per_second) * elapsed * 1.5),
+        )
+        self.motion_active = True
         return PtzVelocityCommand(
             pan=_aw_speed(self._pan_delta),
             tilt=_aw_speed(self._tilt_delta),
@@ -1230,12 +1456,27 @@ class SmoothPtzVelocityController:
 
 def _pursuit_axis(
     error: float, world_speed: float, aim: float, *, hold: float, lookahead: float,
+    lead: float | None = None, in_flight: float | None = None,
 ) -> float:
-    """Aim speed for one axis: the subject's own speed plus a centring term."""
+    """Aim speed for one axis: the subject's own speed plus a centring term.
+
+    ``lead`` is how far the camera's present motion still carries the
+    picture before this command takes over: the frame's age plus the command
+    delay for an error read from the frame, less for one already moved to
+    the present.
+    """
 
     walking = _smoothstep((abs(world_speed) - _WALK_THRESHOLD) / _WALK_THRESHOLD)
-    # Where the subject will be once this command takes effect.
-    predicted = error + (world_speed - aim) * lookahead * walking
+    lead = lookahead if lead is None else lead
+    in_flight = aim if in_flight is None else in_flight
+    # Where the subject will be once this command takes effect: a walker's
+    # own motion, and for anyone the camera's own (a still subject's
+    # correction otherwise overshot by the distance still in flight).
+    still = error - in_flight * lead
+    if still * error < 0.0:
+        # Enough already in flight: stop, do not reverse against it.
+        still = 0.0
+    predicted = (error + (world_speed - aim) * lookahead) * walking + still * (1.0 - walking)
     # The band is for a subject standing still; a walker held at its edge
     # trailed 0.12-0.15 of the frame behind centre (virtual 10-25 P), and
     # while the camera is already moving a correction is not seen as one.
@@ -1295,11 +1536,11 @@ def _adapt_gain(gain: float, previous: float, target: float, elapsed: float) -> 
     return gain, target
 
 
-def _ramp(current: float, target: float, elapsed: float) -> float:
+def _ramp(current: float, target: float, elapsed: float, acceleration: float = _PURSUIT_ACCELERATION) -> float:
     """Accelerate gently, but brake and reverse promptly."""
 
     slowing = current * target < 0 or abs(target) < abs(current)
-    step = (_PURSUIT_BRAKING if slowing else _PURSUIT_ACCELERATION) * elapsed
+    step = (_PURSUIT_BRAKING if slowing else acceleration) * elapsed
     if abs(target - current) <= step:
         return target
     return current + math.copysign(step, target - current)

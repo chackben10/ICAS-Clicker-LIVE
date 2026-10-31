@@ -1001,6 +1001,13 @@ class PtzAutomationService:
                 return
 
         if decision.state != FramingState.READY or decision.desired_pose is None:
+            if (
+                self.tracking_refinements_enabled
+                and config.automation.mode == "subject"
+                and actual is not None
+                and self._coast(actual, now, authority_generation)
+            ):
+                return
             self._handle_target_loss(now, decision.reason)
             return
         self._last_target_seen = now
@@ -1009,6 +1016,14 @@ class PtzAutomationService:
             decision.target_bounds,
             len(self._target_key),
             len(decision.target_ids),
+        ) or (
+            # The same locked people, found again by the PTZ after the wide
+            # camera steered: their boxes are in different spaces, and the
+            # dwell that followed stopped the camera mid-sprint (virtual
+            # 10-25 P, seed 2, 142.2 s).
+            self.tracking_refinements_enabled
+            and _lock_numbers(decision.target_ids) == _lock_numbers(self._target_key)
+            and bool(decision.target_ids)
         )
         if decision.target_ids != self._target_key and not same_target:
             self._target_key = decision.target_ids
@@ -1252,6 +1267,34 @@ class PtzAutomationService:
             actual.zoom,
         )
 
+    def _coast(self, actual: PtzMotorPose, now: float, authority_generation: int) -> bool:
+        """Dev: keep turning after a sprinter who just left the shot.
+
+        Holding where they left meant stopping a frame-width behind someone
+        still running, with only the wide camera's identity to get them back.
+        False when there is nothing to coast on; the loss is then handled
+        as before.
+        """
+
+        with self._lock:
+            if not self._armed or authority_generation != self._authority_generation:
+                return False
+            frame_spans = None
+            if self._geometry is not None:
+                try:
+                    frame_spans = self._geometry.image_axis_motor_units(actual)
+                except (ValueError, AttributeError):
+                    pass
+            command = self._velocity.coast(
+                actual=actual, config=self.config.automation, now=now, frame_spans=frame_spans,
+            )
+            if command is None:
+                return False
+            self._snapshot.state = AutomationState.ARMED_TRACKING
+            self._snapshot.message = "Following the locked subject out of the shot"
+        self._send_velocity_command(command, now, authority_generation, motion_active=True)
+        return True
+
     def _handle_target_loss(self, now: float, reason: str) -> None:
         elapsed = now - self._last_target_seen
         limits = self.config.automation
@@ -1389,6 +1432,12 @@ class PtzAutomationService:
                 live_torso=live_torso,
             )
             motion_active = self._velocity.motion_active
+        self._send_velocity_command(command, now, authority_generation, motion_active=motion_active)
+
+    def _send_velocity_command(
+        self, command: PtzVelocityCommand, now: float, authority_generation: int, *, motion_active: bool,
+    ) -> None:
+        with self._lock:
             previous = self._last_velocity_command
             refresh = self.config.automation.continuous_command_refresh_seconds
             refresh_due = command.moving and now - self._last_velocity_sent >= refresh
@@ -1702,6 +1751,12 @@ def _pose_is_settled(actual: PtzMotorPose, commanded: PtzMotorPose, limits) -> b
         and abs(actual.tilt - commanded.tilt) <= limits.tilt_deadband_units
         and abs(actual.zoom - commanded.zoom) <= limits.zoom_deadband_units
     )
+
+
+def _lock_numbers(target_ids: tuple[str, ...]) -> set[str]:
+    """'ptz:1' and 'locked:1' are both lock 1."""
+
+    return {item.split(":", 1)[-1] for item in target_ids}
 
 
 def _target_is_continuous(

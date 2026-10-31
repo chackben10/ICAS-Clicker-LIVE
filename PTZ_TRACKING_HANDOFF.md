@@ -621,6 +621,101 @@ Open:
    second person it should not.
 3. The damping pass.
 
+## 2026-10-30: the user's notes on virtual P (32556f7)
+
+Four notes on run 20261027-003518 (seed 0), all app behaviour:
+- 5.4 s "cut off the subject head";
+- 11.6 s "from 5.4 s till now the camera movement shouldn't have happened";
+- 78 s "too much below the subject";
+- 142.9 s "completely lost the subject".
+
+The user wants a still subject to get one smooth correction with no
+overshoot and no hunting.
+
+**Still subject (arm: head 0.37 → -0.10, then 8 s of tilt hunting).** Three
+causes, all in `velocity_controller.py`:
+- The first update after a reset took 0.25 s as its acceleration step: a
+  jump to 0.45 frame/s. The first tilt now ramps over one analysis.
+  Resuming after a loss is not arming: `halt()` keeps full steps.
+- A still subject's correction ignored the motion already in flight
+  (command delay plus motor easing). `_pursuit_axis` now subtracts it
+  (`_STILL_LEAD`, on the command eased like the motor), braking without
+  ever reversing against it.
+- The calm filter smoothed an error the correction itself was moving, so
+  it lagged by its time constant and pushed past the line. It now filters
+  in the world: it is shifted by the camera's motion between readings
+  (still axes only) and starts from the first reading.
+- Once started, a tilt correction finishes at the line (`_CORRECTION_HOLD`)
+  instead of stopping at the band's edge.
+- Closed loop with the measured delays: head 0.37 → 0.115 in one move with
+  no reversal. The committed code went to 0.031 and back.
+
+**Sprint (10 m in 3.5 s, 3,000-4,000 pan units/s).** It was lost through a
+chain of separate faults:
+- *Sprint response.* A single subject turning the camera faster than
+  1,500 pan units/s (`_SPRINT_PAN_RATE`, an angle, not frames/s) widens at
+  once by 650 units at speed 40, and accelerates the pan at 6/s².
+- *Coasting.* Lost while heading out at the edge, the camera keeps turning
+  at their speed (at least what it was already commanding) for 0.5 s, then
+  fades to zero by 1.5 s, widening (`coast()`, called from the loss path).
+  It survives `halt()` and brief re-sightings, and seeds the speed when they
+  are found again.
+- *Brief dropouts.* One or two missed analyses no longer forget the
+  subject's speed (`_DROPOUT_KEEP_SECONDS`); detected every other frame at
+  the edge, the sprinter never read as moving.
+- *A sprint's widening* stops as soon as nothing asks for it. An ordinary
+  escape keeps its slow ease-out: stopping that too cost Sunday Q half its
+  in-shot time.
+- *Pan span.* `image_axis_motor_units` took a 32-unit finite difference
+  across calibration anchors; at an anchor boundary one frame read as 371
+  pan units instead of ~4,000. The derivative now comes from the pose
+  planes.
+- *Same target.* 'locked:1' → 'ptz:1' is the same lock (`_lock_numbers`); the
+  target dwell there halted the camera mid-sprint.
+- *Identity (`target_lock.py`, strict/Dev only):*
+  - The PTZ tracker hands a dropped ID to whoever is nearest. A remembered
+    PTZ ID is forgotten when its box is no longer this person: height out
+    of range (unless clipped by the frame), or further from the prediction
+    than they could have moved (`_ID_JUMP_*`). Checked during crossings
+    too. Seen at 142.7 s (a seated woman a third his height) and 119 s (a
+    neighbour of the same height, followed for 42 s).
+  - A newcomer slower than the lock may differ in speed by up to 0.15 more
+    with time unseen: a sprinter who stopped was refused for his old speed.
+    Faster is still refused (the child running past a hidden speaker).
+  - The wide camera's witness tolerance grows with the lock's speed: its
+    view is ~0.6 s old.
+
+**Too much floor at 78 s.** Not fixed. A creep-in while walking raised the
+feet median 0.72 → 0.77, but it tightened into a packed group and framed a
+bystander for 12 s (`test_sunday_packed_group`), and it added zoom pumps on
+Sunday L. Removed. Still open.
+
+Results (virtual, fast mode; the virtual stage changes themselves are the
+simulator session's):
+- P, 16 seeds:
+  - in shot 99.3%, longest loss 0.6 s (sprint 0.3-1.3 s);
+  - before: 94.5% and 2.8-14.9 s on 3 seeds;
+  - tilt reversals small 11.2 / visible 5.9 per min (before 13.9 / 7.5).
+- Q, 8 seeds: 99.3% in shot. Seeds that lock the second person centre the
+  pair (0.16 off the target), as before: open item 2.
+- R, 8 seeds: 87.6% in shot (committed 87.6%), well framed 56% (52%).
+- Sunday replays, 6 seeds, singles, committed → now:
+  - framed 86.9 → 86.4%;
+  - in frame 93.1 → 93.3%;
+  - worst loss 33.2 → 23.2 s;
+  - pumps 2.3 → 2.3/min;
+  - visible pan reversals 3.0 → 2.1, small 6.8 → 7.5;
+  - tilt small 5.2 → 4.8.
+  - By scene: K 73 → 78%, M 75 → 81%; L 95 → 90%, P 84 → 79%, Q 46 → 34%.
+  - Groups: framed 54.8 → 53.8%, in frame 99.1 → 98.7%, worst 6.8 → 6.6 s.
+  - Q (27 s, frequent losses) varies a lot by seed in both builds. Its
+    seed 5 fell 0.86 → 0.29 in shot, and no single change switched off
+    brings it back. Earlier drafts that lost Q (an eased start after every
+    loss; stopping every escape's ease-out) were found that way and fixed.
+
+Open: the floor under a walking full-body shot; Sunday Q seed 5; the items
+above.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.

@@ -598,9 +598,13 @@ class SubjectTargetLock:
                 ),
                 None,
             )
+            # The wide camera's view is up to ~0.6 s old (4 analyses a second
+            # plus latency): a sprinter is that far past it, and the witness
+            # refused him while the camera coasted to a stop (virtual 10-25
+            # P, seed 4, 142.2-143.3 s).
             if witness is not None and _anchor_distance(
                 candidate.reference_bounds, witness.reference_bounds,
-            ) > _REACQUIRE_WITNESS_DISTANCE:
+            ) > _REACQUIRE_WITNESS_DISTANCE + abs(locked.velocity_x) * _WITNESS_AGE:
                 locked.pending_ptz_track_id = None
                 locked.pending_ptz_frames = 0
                 continue
@@ -617,9 +621,18 @@ class SubjectTargetLock:
             # Horizontal only: people cross the stage sideways, while a box's
             # vertical centre jumps whenever a lectern hides more or less of
             # the body -- that jitter rejected the real speaker live.
-            if velocity is not None and abs(
-                velocity[0] - locked.velocity_x
-            ) > _REACQUIRE_VELOCITY_MISMATCH:
+            # Unseen, a mover may have slowed: a sprinter who stopped was
+            # refused for his old speed until a stranger took his place
+            # (virtual 10-25 P, 143 s). Someone moving where a still person
+            # was is still refused (a child running through, live 10-18).
+            allowance = _REACQUIRE_VELOCITY_MISMATCH
+            if velocity is not None and locked.ptz_seen_monotonic > 0.0 and (
+                abs(velocity[0]) < abs(locked.velocity_x)
+                and (velocity[0] * locked.velocity_x >= 0.0 or abs(velocity[0]) < _REACQUIRE_VELOCITY_MISMATCH / 2.0)
+            ):
+                unseen = max(0.0, now - locked.ptz_seen_monotonic)
+                allowance += min(_REACQUIRE_SPEED_CHANGE * unseen, _REACQUIRE_SPEED_CHANGE_MAX)
+            if velocity is not None and abs(velocity[0] - locked.velocity_x) > allowance:
                 locked.pending_ptz_track_id = None
                 locked.pending_ptz_frames = 0
                 continue
@@ -944,6 +957,7 @@ class SubjectTargetLock:
             crossing = (
                 self.strict_identity and source == "ptz" and now < locked.crossing_until
             )
+            own_prediction = predicted
             if crossing:
                 predicted = _crossing_prediction(locked, now)
                 remembered_id = None
@@ -952,6 +966,22 @@ class SubjectTargetLock:
                     predicted.center_distance(candidate.reference_bounds),
                     locked.reference_bounds.center_distance(candidate.reference_bounds),
                 )
+                if (
+                    self.strict_identity
+                    and source == "ptz"
+                    and locked.ptz_track_id is not None
+                    and candidate.subject.track_id == locked.ptz_track_id
+                    and not _id_still_this_person(locked, candidate, own_prediction, now)
+                ):
+                    # The PTZ tracker hands a dropped ID to whoever is
+                    # nearest its last box: the person missed for one
+                    # analysis, or whipped past at a sprint, and the ID
+                    # went to someone a fifth of a frame away, or to a
+                    # seated woman a third his height (virtual 10-25 P,
+                    # 119 s and 142.7 s). An ID is not a person: forget it,
+                    # so whoever holds it now is judged as a newcomer.
+                    locked.ptz_track_id = None
+                    remembered_id = None
                 same_source_id = (
                     candidate.subject.track_id == remembered_id
                     and not contested[candidate_index]
@@ -1178,6 +1208,27 @@ def _plausible_audience_replacement(
     return True
 
 
+def _id_still_this_person(
+    locked: _LockedSubject, candidate: _ReferenceCandidate, predicted: NormalizedRect, now: float,
+) -> bool:
+    """Whether the locked person's own PTZ ID is still on them: about their
+    height (taller allowed, as after a lectern), and no further from where
+    they should be than they could have gone since the PTZ last saw them."""
+
+    box = candidate.subject.bounds
+    clipped = (
+        box.x <= _FRAME_EDGE or box.y <= _FRAME_EDGE
+        or box.x + box.width >= 1.0 - _FRAME_EDGE or box.y + box.height >= 1.0 - _FRAME_EDGE
+    )
+    # A box cut by the frame edge under-reads their height.
+    if not clipped and not _height_consistent(locked, candidate, _REACQUIRE_TALLER):
+        return False
+    if locked.ptz_seen_monotonic <= 0.0:
+        return True
+    unseen = max(0.0, now - locked.ptz_seen_monotonic)
+    return predicted.center_distance(candidate.reference_bounds) <= _ID_JUMP_BASE + _ID_JUMP_SPEED * unseen
+
+
 def _height_consistent(
     locked: _LockedSubject, candidate: _ReferenceCandidate, upper: float,
 ) -> bool:
@@ -1245,7 +1296,12 @@ _REACQUIRE_MAXIMUM = 0.40
 _REACQUIRE_HEIGHT_RANGE = (0.65, 1.55)
 _REACQUIRE_CONFIRMATIONS = 3
 _REACQUIRE_VELOCITY_MISMATCH = 0.10
+# How fast someone unseen may have slowed (reference units/s per s), up to
+# stopping from a sprint (~0.2).
+_REACQUIRE_SPEED_CHANGE = 0.15
+_REACQUIRE_SPEED_CHANGE_MAX = 0.15
 _REACQUIRE_WITNESS_DISTANCE = 0.06
+_WITNESS_AGE = 0.6
 _REACQUIRE_UNWITNESSED_DISTANCE = 0.15
 _OFFSET_CONTINUITY = 0.05
 _RENEWAL_WINDOW = 0.35
@@ -1257,6 +1313,12 @@ _HEIGHT_SAMPLES = 4
 # as tall as the height learned at the podium (live 2026-10-18, refused for
 # 20 s). Shorter than the learned height still means someone else.
 _REACQUIRE_TALLER = 2.4
+# How far the locked person's own ID may move from where they should be, in
+# reference units: a sprint is ~0.2/s, an ID handed to a neighbour jumps
+# 0.08 in one analysis.
+_ID_JUMP_BASE = 0.05
+_ID_JUMP_SPEED = 0.25
+_FRAME_EDGE = 0.01
 
 
 def _best_assignment(pairs: list[tuple[float, int, int]]) -> dict[int, int]:

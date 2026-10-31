@@ -503,12 +503,16 @@ class PtzGeometryModel:
         polygon = self.reference_polygon_for_pose(pose)
         width = max(x for x, _ in polygon)-min(x for x, _ in polygon)
         height = max(y for _, y in polygon)-min(y for _, y in polygon)
-        cx = sum(x for x, _ in polygon)/len(polygon)
-        cy = sum(y for _, y in polygon)/len(polygon)
-        pan = self.reference_polygon_for_pose(PtzMotorPose(pose.pan+32,pose.tilt,pose.zoom))
-        tilt = self.reference_polygon_for_pose(PtzMotorPose(pose.pan,pose.tilt+32,pose.zoom))
-        dx = sum(x for x, _ in pan)/len(pan)-cx
-        dy = sum(y for _, y in tilt)/len(tilt)-cy
+        # The derivative from the pose planes alone: the footprint's shape
+        # comes from the nearest calibration anchor, and a 32-unit step that
+        # changed anchor moved its centroid by a jump, not a derivative --
+        # one image width read as 371 pan units instead of ~4,000 (virtual
+        # 10-25 P, 141.8 s), mid-sprint.
+        _, cx, cy, _ = self._pose_projection(pose)
+        _, pan_x, _, _ = self._pose_projection(PtzMotorPose(pose.pan+32,pose.tilt,pose.zoom))
+        _, _, tilt_y, _ = self._pose_projection(PtzMotorPose(pose.pan,pose.tilt+32,pose.zoom))
+        dx = pan_x-cx
+        dy = tilt_y-cy
         if abs(dx)<1e-9 or abs(dy)<1e-9:
             raise ValueError("Calibration has no usable pan/tilt image derivative.")
         return abs(32*width/dx), abs(32*height/dy)
