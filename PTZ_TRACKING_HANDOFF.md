@@ -729,6 +729,72 @@ Follow-up (simulator re-run of 2aa79c6, R seeds 1-2 worse):
   (the camera never switches to someone else on its own).
 - R, 8 seeds: 87.6 → 89.2% in shot. P (16 seeds) and Sunday unchanged.
 
+## 2026-10-31: corrected scenes (the user's notes on 0c3b7d9)
+
+The simulator session rebuilt P/Q/R. The speaker is now also placed from
+the real PTZ's own detections, and the box and head top now come out where
+Apple Vision puts them. So Q is a different scene: he walks to the piano and
+the drums on the raised back of the platform. Baselines moved; compare on
+the corrected scenes only.
+
+- Q, "head cut, 16-20% empty below the soles" (the same thing as P 78 s,
+  "too much below the subject"). The cause was not the framing.
+  `PtzFrameAlignment` re-projected each box through the calibration with
+  `ptz_rect_to_reference`, which clamps to the Audience picture. The back
+  of the platform is above that picture, so the head came back at 0.11 of
+  the PTZ frame whatever it really was, and the shot put that false head
+  top on the headroom line. Corner projection also widened tall boxes on
+  every round trip (the calibration is sheared: +0.05 each side with the
+  camera still). Alignment now re-projects edge midpoints, unclamped, via
+  new `ptz_point_to_reference` / `reference_point_to_ptz_image`: the same
+  box back at the same pose.
+- P 5.5 s, "why did this fast motion start". Hips that just cleared the
+  pulpit (he stands on its step) counted as legs seen. The drawn podium
+  region still chose the podium shot, now around a head-to-feet box with
+  feet estimated at 1.08 (behind the pulpit), and it zoomed out 3427 → 2935,
+  then back in when the hips dropped. Hips now say legs visible only when
+  the feet they imply are inside the frame (ankles seen still count). The
+  operator's shot is now held.
+  A first version cut every podium-region box at the lectern. That cost
+  Sunday M 3 points: whole-body preachers in the region lost the stature
+  memory.
+- R seed 0: the pair locked at arm. The gray jacket's PTZ ID was dropped at
+  35 s when his box grew 0.3 → 0.8 of the frame under the same head
+  (stepping out from behind the front row), past the 2.4x height bound, with
+  a centre that moved down with his legs. Held on the Audience camera alone,
+  the pair's shot stayed wide to the end. `_id_still_this_person` now
+  measures the head (box top), not the centre, and only "much shorter"
+  (the seated bystander) fails on height.
+  Removed the unused `_REACQUIRE_TALLER`.
+- P 143.7 s, "keep him a bit more centred": no separate change. On the
+  corrected scene the post-sprint offset drops from a worst of 0.26-0.54
+  (s0 left the frame) to 0.23-0.38 across 6 seeds. The rest is the speed
+  estimate trailing his stop by ~0.25 s.
+
+Not changed, worth knowing: the controller receives boxes the alignment
+has already moved to the present pose, but still treats them as frame-age
+old. It adds the tilt since capture again, and its speed reading picks up
+latency × camera deceleration (~0.2 frame/s after a sprint). Feeding it
+consistent inputs either way (no alignment, or `observed_at=now`) nearly
+doubled small pan/tilt reversals (P 9.7 → 17-19/min). Its constants are
+tuned on the current inputs, so leave it unless retuning the controller.
+
+Results (fast mode, corrected scenes, 0c3b7d9 → now):
+- Q, 4 seeds: in shot 73 → 98%, well framed 59 → 97%, head cut 15 → 1%,
+  longest loss 2.2 → 0.5 s.
+- P, 8 seeds: in shot 98.2 → 97.9%, well framed 95.2 → 95.1%, too wide 2.6
+  → 2.0%, zoom pumps 4.0 → 2.8/min, tilt small reversals 12.4 → 11.4/min,
+  torso p50 0.042 → 0.048. Post-sprint "too wide" spans (slow re-tighten
+  after the sprint widening) occur in both builds, seed by seed.
+- R, 4 seeds: well framed 67.7 → 67.4% (s0 69 → 76%, it was 34% before the
+  ID change), too wide 31 → 30%. R's remaining "too wide" is the pair
+  locked at arm (open item 2).
+- Sunday replays, 6 seeds: singles and groups identical to 0c3b7d9.
+
+Still open: P 78 s. Feet now sit at 0.72-0.87 of the frame (0c3b7d9:
+0.56-0.68). The remaining floor is the zoom holding while he walks: the
+framing asks for 3127-3189, and the lens stays at ~2900 until he stops.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.

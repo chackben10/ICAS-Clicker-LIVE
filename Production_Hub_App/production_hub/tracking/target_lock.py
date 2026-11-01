@@ -1211,9 +1211,16 @@ def _plausible_audience_replacement(
 def _id_still_this_person(
     locked: _LockedSubject, candidate: _ReferenceCandidate, predicted: NormalizedRect, now: float,
 ) -> bool:
-    """Whether the locked person's own PTZ ID is still on them: about their
-    height (taller allowed, as after a lectern), and no further from where
-    they should be than they could have gone since the PTZ last saw them."""
+    """Whether the locked person's own PTZ ID is still on them: not much
+    shorter than they are, and their head no further from where it should
+    be than they could have gone since the PTZ last saw them.
+
+    Taller is the same person with more of them showing: the gray jacket
+    stepping out from behind the front row grew 0.3 -> 0.8 of the frame
+    under the same head, and lost his ID to the 2.4x bound and to a centre
+    that moved down with his legs -- held on the Audience camera alone, the
+    pair's shot stayed wide for 3 minutes (virtual 10-25 R, seed 0, 35 s).
+    """
 
     box = candidate.subject.bounds
     clipped = (
@@ -1221,13 +1228,13 @@ def _id_still_this_person(
         or box.x + box.width >= 1.0 - _FRAME_EDGE or box.y + box.height >= 1.0 - _FRAME_EDGE
     )
     # A box cut by the frame edge under-reads their height.
-    if not clipped and not _height_consistent(locked, candidate, _REACQUIRE_TALLER):
+    if not clipped and not _height_consistent(locked, candidate, math.inf):
         return False
     if locked.ptz_seen_monotonic <= 0.0:
         return True
     unseen = max(0.0, now - locked.ptz_seen_monotonic)
     dx = candidate.reference_bounds.center[0] - predicted.center[0]
-    dy = candidate.reference_bounds.center[1] - predicted.center[1]
+    dy = candidate.reference_bounds.y - predicted.y
     if dx * locked.velocity_x > 0.0:
         # Ahead along their own walk is where a walker's box lands when it
         # widens or the speed estimate trails: the shawl walking out of the
@@ -1316,10 +1323,6 @@ _RENEWAL_DISTANCE = 0.05
 _SETTLED_SECONDS = 2.0
 _SETTLED_SPEED = 0.08
 _HEIGHT_SAMPLES = 4
-# A lectern hides the lower body: the same speaker stepping out can be twice
-# as tall as the height learned at the podium (live 2026-10-18, refused for
-# 20 s). Shorter than the learned height still means someone else.
-_REACQUIRE_TALLER = 2.4
 # How far the locked person's own ID may move from where they should be, in
 # reference units: a sprint is ~0.2/s, an ID handed to a neighbour jumps
 # 0.08 in one analysis.

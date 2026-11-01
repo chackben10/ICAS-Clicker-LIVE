@@ -47,7 +47,7 @@ class PtzFrameAlignment:
                 unpredicted.append(subject)
                 leads.append(0.0)
                 continue
-            reference = geometry.ptz_rect_to_reference(subject.bounds, old_pose)
+            reference = _to_reference(geometry, subject.bounds, old_pose)
             # Estimate subject motion in the fixed calibration plane: camera
             # pan/tilt must not be mistaken for the person walking. Only fresh
             # observations advance this estimate; repeated frames do not.
@@ -79,9 +79,9 @@ class PtzFrameAlignment:
             lead_y = max(-reference.height * .25, min(reference.height * .25, vy * horizon))
             predicted = NormalizedRect(reference.x + lead_x, reference.y + lead_y,
                                        reference.width, reference.height)
-            current = geometry.reference_rect_to_ptz_image(predicted, actual)
+            current = _to_image(geometry, predicted, actual)
             subjects.append(_moved(subject, current))
-            unpredicted.append(_moved(subject, geometry.reference_rect_to_ptz_image(reference, actual)))
+            unpredicted.append(_moved(subject, _to_image(geometry, reference, actual)))
             leads.append(lead_x)
         # Predict a group only when its members move together. Independent
         # gestures or opposing movement should affect framing, not initiate
@@ -91,6 +91,37 @@ class PtzFrameAlignment:
         self.observations = {key: value for key, value in self.observations.items()
                              if now - value[0] <= 1.0}
         return replace(snapshot, subjects=tuple(subjects))
+
+
+def _to_reference(geometry, bounds: NormalizedRect, pose: PtzMotorPose) -> NormalizedRect:
+    """The box's edges in the reference frame, by their midpoints.
+
+    Projecting the corners and taking their bounding box widened a tall box
+    on every round trip (the reference is sheared against the PTZ image: a
+    full-height box gained ~0.05 each side with the camera still), and the
+    rectangle projection clamps to the Audience picture: a preacher on the
+    raised back of the platform, above it, had his head moved down to 0.11
+    of the PTZ frame and framed on the headroom line with his hair at the
+    edge (virtual 10-25 Q, corrected scene).
+    """
+
+    cx, cy = bounds.center
+    left = geometry.ptz_point_to_reference(bounds.x, cy, pose)[0]
+    right = geometry.ptz_point_to_reference(bounds.x + bounds.width, cy, pose)[0]
+    top = geometry.ptz_point_to_reference(cx, bounds.y, pose)[1]
+    bottom = geometry.ptz_point_to_reference(cx, bounds.y + bounds.height, pose)[1]
+    return NormalizedRect(left, top, right - left, bottom - top)
+
+
+def _to_image(geometry, bounds: NormalizedRect, pose: PtzMotorPose) -> NormalizedRect:
+    """Inverse of `_to_reference`: the same box back when the pose is the same."""
+
+    cx, cy = bounds.center
+    left = geometry.reference_point_to_ptz_image(bounds.x, cy, pose)[0]
+    right = geometry.reference_point_to_ptz_image(bounds.x + bounds.width, cy, pose)[0]
+    top = geometry.reference_point_to_ptz_image(cx, bounds.y, pose)[1]
+    bottom = geometry.reference_point_to_ptz_image(cx, bounds.y + bounds.height, pose)[1]
+    return NormalizedRect(left, top, right - left, bottom - top)
 
 
 def _moved(subject, bounds: NormalizedRect):

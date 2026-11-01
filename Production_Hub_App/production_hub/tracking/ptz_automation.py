@@ -1865,10 +1865,14 @@ class _LegsVisibility:
     design, 2026-10-25), in addition to the podium region drawn at
     calibration -- which said "not podium" for 8 s of a preacher standing
     at the pulpit (virtual 10-25 P, 58-66 s).
-    Hips seen by the pose say legs visible; hips not seen where the
-    person's proportions put them inside the frame say hidden. Hips below
-    the frame (a tight shot) say nothing. Either way it must hold for
-    SWITCH seconds: walking past a stand is not standing at one.
+    Feet seen say legs visible, and so do hips seen with the feet they put
+    inside the frame; hips not seen where the person's proportions put them
+    inside the frame say hidden. Hips or feet below the frame (a tight shot)
+    say nothing: a preacher whose hips just cleared the pulpit from its step
+    read as legs seen, and the podium shot zoomed out 3427 -> 2935 at arm to
+    fit feet behind it, then back in (virtual 10-25 P, 5.5 s: "why did this
+    fast motion start"). Either way it must hold for SWITCH seconds: walking
+    past a stand is not standing at one.
     """
 
     def __init__(self) -> None:
@@ -1886,8 +1890,11 @@ class _LegsVisibility:
             self._track, self._hidden, self._evidence = subject.track_id, None, None
         body = subject.body
         evidence: bool | None
-        if body.hip_y is not None and "hip_y" not in body.estimated:
+        feet = subject.bounds.y + subject.bounds.height
+        if body.ankle_y is not None and "ankle_y" not in body.estimated:
             evidence = False
+        elif body.hip_y is not None and "hip_y" not in body.estimated:
+            evidence = False if feet < 1.0 else None
         elif (
             body.head_top is not None
             and "head_top" not in body.estimated

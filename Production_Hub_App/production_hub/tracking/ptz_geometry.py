@@ -428,27 +428,34 @@ class PtzGeometryModel:
     ) -> NormalizedRect:
         """Project a PTZ detection through the estimated current viewport."""
 
+        return _bounds([
+            self.ptz_point_to_reference(x, y, current_pose)
+            for x, y in (
+                (bounds.x, bounds.y),
+                (bounds.x + bounds.width, bounds.y),
+                (bounds.x + bounds.width, bounds.y + bounds.height),
+                (bounds.x, bounds.y + bounds.height),
+            )
+        ])
+
+    def ptz_point_to_reference(
+        self, x: float, y: float, current_pose: PtzMotorPose,
+    ) -> tuple[float, float]:
+        """One PTZ image point in the reference frame, not clamped to it:
+        the PTZ sees past the Audience camera's edges (the back of the
+        platform is above its picture)."""
+
         anchor, center_x, center_y, scale = self._pose_projection(current_pose)
-        points = []
-        for x, y in (
-            (bounds.x, bounds.y),
-            (bounds.x + bounds.width, bounds.y),
-            (bounds.x + bounds.width, bounds.y + bounds.height),
-            (bounds.x, bounds.y + bounds.height),
-        ):
-            projected = _project_normalized(
-                anchor.ptz_to_audience,
-                x * anchor.ptz_size[0],
-                y * anchor.ptz_size[1],
-                anchor.audience_size,
-            )
-            points.append(
-                (
-                    center_x + (projected[0] - anchor.center_x) * scale,
-                    center_y + (projected[1] - anchor.center_y) * scale,
-                )
-            )
-        return _bounds(points)
+        projected = _project_normalized(
+            anchor.ptz_to_audience,
+            x * anchor.ptz_size[0],
+            y * anchor.ptz_size[1],
+            anchor.audience_size,
+        )
+        return (
+            center_x + (projected[0] - anchor.center_x) * scale,
+            center_y + (projected[1] - anchor.center_y) * scale,
+        )
 
     def reference_rect_to_ptz_image(
         self,
@@ -463,6 +470,21 @@ class PtzGeometryModel:
         they are and widen by exactly enough to bring them back.
         """
 
+        return _unclamped_bounds([
+            self.reference_point_to_ptz_image(x, y, current_pose)
+            for x, y in (
+                (bounds.x, bounds.y),
+                (bounds.x + bounds.width, bounds.y),
+                (bounds.x + bounds.width, bounds.y + bounds.height),
+                (bounds.x, bounds.y + bounds.height),
+            )
+        ])
+
+    def reference_point_to_ptz_image(
+        self, x: float, y: float, current_pose: PtzMotorPose,
+    ) -> tuple[float, float]:
+        """Exact inverse of `ptz_point_to_reference`, not clamped."""
+
         anchor, center_x, center_y, scale = self._pose_projection(current_pose)
         if abs(scale) < 1e-9:
             raise ValueError("The PTZ pose projection is singular.")
@@ -472,27 +494,12 @@ class PtzGeometryModel:
             )
         except np.linalg.LinAlgError as exc:
             raise ValueError("The calibration transform cannot be inverted.") from exc
-        points = []
-        for x, y in (
-            (bounds.x, bounds.y),
-            (bounds.x + bounds.width, bounds.y),
-            (bounds.x + bounds.width, bounds.y + bounds.height),
-            (bounds.x, bounds.y + bounds.height),
-        ):
-            audience_x = anchor.center_x + (x - center_x) / scale
-            audience_y = anchor.center_y + (y - center_y) / scale
-            projected = _project(
-                inverse,
-                audience_x * anchor.audience_size[0],
-                audience_y * anchor.audience_size[1],
-            )
-            points.append(
-                (
-                    projected[0] / anchor.ptz_size[0],
-                    projected[1] / anchor.ptz_size[1],
-                )
-            )
-        return _unclamped_bounds(points)
+        projected = _project(
+            inverse,
+            (anchor.center_x + (x - center_x) / scale) * anchor.audience_size[0],
+            (anchor.center_y + (y - center_y) / scale) * anchor.audience_size[1],
+        )
+        return projected[0] / anchor.ptz_size[0], projected[1] / anchor.ptz_size[1]
 
     def image_axis_motor_units(self, pose: PtzMotorPose) -> tuple[float, float]:
         """Encoder displacement corresponding to one current image width/height.
