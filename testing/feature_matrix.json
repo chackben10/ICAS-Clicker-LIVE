@@ -250,7 +250,8 @@
         "testing/tests/unit/test_dev_still_and_sprint.py::test_the_same_lock_found_again_is_the_same_target",
         "testing/tests/unit/test_dev_corrected_scenes.py::test_a_still_camera_gets_its_boxes_back_unchanged",
         "testing/tests/unit/test_dev_corrected_scenes.py::test_hips_with_the_feet_below_the_frame_say_nothing_about_the_legs",
-        "testing/tests/unit/test_dev_corrected_scenes.py::test_a_person_revealed_under_the_same_head_keeps_their_id"
+        "testing/tests/unit/test_dev_corrected_scenes.py::test_a_person_revealed_under_the_same_head_keeps_their_id",
+        "testing/tests/unit/test_dev_corrected_scenes.py::test_the_way_back_from_a_sprints_widening_is_not_a_creep"
       ],
       "features": [
         "propresenter",

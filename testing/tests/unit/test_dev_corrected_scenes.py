@@ -87,3 +87,23 @@ def test_a_person_revealed_under_the_same_head_keeps_their_id():
     assert not _id_still_this_person(locked, candidate(.40, .08), predicted, 10.083)
     # Much shorter is still someone else (the seated bystander).
     assert not _id_still_this_person(locked, candidate(.30, .03), predicted, 10.083)
+
+
+def test_the_way_back_from_a_sprints_widening_is_not_a_creep():
+    # After the sprint he stood centred at 0.24 of the frame for 10 s: the
+    # lens tightened at the ordinary top speed, 8 (virtual 10-25 P, 144 s).
+    from production_hub.core.config.models import PtzAutomationConfig
+    from production_hub.tracking import velocity_controller as vc
+    from production_hub.tracking.velocity_controller import SmoothPtzVelocityController
+    from testing.tests.unit.test_dev_still_and_sprint import _crossing
+
+    config = PtzAutomationConfig()
+    ordinary = float(config.continuous_zoom_max_speed)
+    sprinter = SmoothPtzVelocityController()
+    _crossing(sprinter, -.8, frames=4)
+    sprinter.halt()  # lost and found again: still the same sprint
+    assert sprinter._tighten_speed(config, 12.0) == vc._SPRINT_RETURN_SPEED > ordinary
+    assert sprinter._tighten_speed(config, 10.0 + vc._SPRINT_RETURN_SECONDS + 1.0) == ordinary
+    walker = SmoothPtzVelocityController()
+    _crossing(walker, -.15, frames=24)
+    assert walker._tighten_speed(config, 12.0) == ordinary

@@ -791,6 +791,16 @@ Results (fast mode, corrected scenes, 0c3b7d9 → now):
   locked at arm (open item 2).
 - Sunday replays, 6 seeds: singles and groups identical to 0c3b7d9.
 
+Follow-up (simulator re-run of ce93ef1: after the sprint, P s0 stood
+centred at zoom 1623, 0.24 of the frame, still at 146.5 s; the real camera
+sat at ~2273). The way back from a sprint's 2x widening tightened at the
+ordinary top speed (8) after the 2 s settle: ~10 s for 1,000 units. For
+20 s after a sprint widening, zoom-in may run at up to 20 while still more
+than 250 units short (`_SPRINT_RETURN_SPEED`). The last stretch keeps the
+creep (arriving fast pumped Sunday L). P, 8 seeds: well framed 95.1 →
+96.4%, too wide 2.0 → 0.6%, pumps 2.8 → 2.5/min. Q, R, Sunday unchanged
+(no sprints).
+
 Still open: P 78 s. Feet now sit at 0.72-0.87 of the frame (0c3b7d9:
 0.56-0.68). The remaining floor is the zoom holding while he walks: the
 framing asks for 3127-3189, and the lens stays at ~2900 until he stops.

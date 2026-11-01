@@ -38,6 +38,12 @@ _SPRINT_PAN_RATE = 1500.0
 # ... so a sprint widens at once, further and faster than an edge escape,
 _SPRINT_ZOOM_UNITS = 650
 _SPRINT_ZOOM_SPEED = 40
+# ... and once they are calm again, the way back is closed at this speed
+# while still far short (the last stretch keeps the creep). At the ordinary
+# tightening speed the preacher stood centred at 0.24 of the frame for 10 s
+# after his sprint (virtual 10-25 P, corrected scene, 144-155 s).
+_SPRINT_RETURN_SPEED = 20
+_SPRINT_RETURN_SECONDS = 20.0
 # ... and is matched with the acceleration otherwise kept for braking.
 _SPRINT_ACCELERATION = 6.0
 # Lost while sprinting toward the edge: keep turning at their speed this
@@ -200,6 +206,7 @@ class SmoothPtzVelocityController:
         self._recent_steps: list[tuple[float, float]] = []
         self._escape_start_zoom = 0.0
         self._escape_sprint_until = -1e9
+        self._sprint_widened_at = -1e9
         self._last_live_edges: tuple[float, float] | None = None
         self._last_observed_at: float | None = None
         # Whether the last update saw anything worth fast analysis.
@@ -283,6 +290,7 @@ class SmoothPtzVelocityController:
         self._recent_steps = []
         self._escape_start_zoom = 0.0
         self._escape_sprint_until = -1e9
+        self._sprint_widened_at = -1e9
         self._last_live_edges = None
         self._last_observed_at = None
         self._gain_x = 1.0
@@ -319,9 +327,9 @@ class SmoothPtzVelocityController:
     def halt(self) -> PtzVelocityCommand:
         # Stopping the camera does not stop the person: a sprinter just lost
         # is still worth coasting after once the automation moves again.
-        coast = (self._coast_pan, self._coast_seen_at)
+        coast = (self._coast_pan, self._coast_seen_at, self._sprint_widened_at)
         self.reset()
-        self._coast_pan, self._coast_seen_at = coast
+        self._coast_pan, self._coast_seen_at, self._sprint_widened_at = coast
         # Resuming after a loss is not arming: the person is off centre and
         # the first command may be a full one (eased, every reacquisition in
         # a scene of frequent losses started slow; Sunday Q in shot 64->29%).
@@ -1130,6 +1138,7 @@ class SmoothPtzVelocityController:
                 # trails a sprinter by is most of a tight frame.
                 self._escape_floor = min(self._escape_floor, self._escape_start_zoom - _SPRINT_ZOOM_UNITS)
                 self._escape_sprint_until = now + 0.4
+                self._sprint_widened_at = now
             self._escape_until = now + 0.4
             self._escaped_at = now
         if group_tracking:
@@ -1211,7 +1220,7 @@ class SmoothPtzVelocityController:
             target_zoom = min(
                 target_zoom,
                 _ZOOM_IN_MAXIMUM_SPEED
-                + far * max(0.0, float(config.continuous_zoom_max_speed) - _ZOOM_IN_MAXIMUM_SPEED),
+                + far * max(0.0, self._tighten_speed(config, now) - _ZOOM_IN_MAXIMUM_SPEED),
             )
             self._zoom_in_resting = False
         maximum_change = float(config.continuous_speed_slew_per_second) * elapsed
@@ -1450,8 +1459,17 @@ class SmoothPtzVelocityController:
             minimum = min(6.0, maximum)
             return -(minimum + ratio * (maximum - minimum))
         ratio = min(1.0, max(0.0, (abs(error) - deadband) / 500.0))
-        magnitude = 2.0 + ratio * (float(config.continuous_zoom_max_speed) - 2.0)
+        fastest = self._tighten_speed(config, now) if direction > 0 else float(config.continuous_zoom_max_speed)
+        magnitude = 2.0 + ratio * (fastest - 2.0)
         return math.copysign(magnitude, direction)
+
+    def _tighten_speed(self, config: Any, now: float) -> float:
+        """Top zoom-in speed: faster on the way back from a sprint's widening."""
+
+        fastest = float(config.continuous_zoom_max_speed)
+        if now - self._sprint_widened_at < _SPRINT_RETURN_SECONDS:
+            fastest = max(fastest, float(_SPRINT_RETURN_SPEED))
+        return fastest
 
 
 def _pursuit_axis(
