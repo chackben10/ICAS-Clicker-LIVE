@@ -265,3 +265,67 @@ class ThumbnailReliabilityTests(unittest.IsolatedAsyncioTestCase):
         service.client.get_bytes = AsyncMock(side_effect=OSError('timeout'))
         self.assertIs(entry, await service.thumbnails.fetch('sermon', 0))
         self.assertEqual(original_age, entry.stored_at)
+
+
+class FocusTimerRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_decay_does_not_cancel_focus_timer_but_clear_does(self):
+        from production_hub.core.automation.triggers import AutomationTriggerMonitor
+        from production_hub.core.automation.models import AutomationDefinition
+        service = ProPresenterService(ProPresenterConfig())
+        service._status_stream = SimpleNamespace(connected=True)
+        service.monitored_slide_index = AsyncMock(return_value=position('sermon', 0))
+        service._active_playlist_uuid = AsyncMock(return_value='sermon')
+        service.monitored_active_presentation = AsyncMock(return_value=document('sermon'))
+        context = SimpleNamespace(propresenter=service)
+        monitor = AutomationTriggerMonitor(context)
+        definition = AutomationDefinition(key='focus', name='Focus', trigger='propresenter.slide_changed',
+                                          interval_seconds=.5, debounce_seconds=15)
+        self.assertFalse((await monitor.due(definition, now=0))[0])
+        service.monitored_slide_index.return_value = position('sermon', 1)
+        self.assertFalse((await monitor.due(definition, now=1))[0])
+        service.monitored_slide_index.return_value = {'presentation_index': None}
+        self.assertFalse((await monitor.due(definition, now=13))[0])
+        due, event = await monitor.due(definition, now=16)
+        self.assertTrue(due)
+        self.assertEqual(event['slide_index'], 1)
+        self.assertFalse((await monitor.due(definition, now=17))[0])
+        service.monitored_slide_index.return_value = position('sermon', 2)
+        await monitor.due(definition, now=18)
+        service.monitored_slide_index.return_value = {'presentation_index': None}
+        service._active_playlist_uuid.return_value = ''
+        self.assertFalse((await monitor.due(definition, now=19))[0])
+        self.assertFalse((await monitor.due(definition, now=34))[0])
+
+    async def test_clicker_press_after_idle_starts_a_new_focus_countdown(self):
+        from production_hub.core.automation.triggers import AutomationTriggerMonitor
+        from production_hub.core.automation.models import AutomationDefinition
+        service = ProPresenterService(ProPresenterConfig())
+        service._status_stream = SimpleNamespace(connected=True)
+        service._note_position(position('sermon', 1), pushed=True)
+        service.monitored_slide_index = AsyncMock(return_value={'presentation_index': None})
+        service._active_playlist_uuid = AsyncMock(return_value='sermon')
+        service.monitored_active_presentation = AsyncMock(return_value=document('sermon'))
+        service.client.trigger = AsyncMock(return_value=True)
+        monitor = AutomationTriggerMonitor(SimpleNamespace(propresenter=service))
+        definition = AutomationDefinition(key='focus', name='Focus', trigger='propresenter.slide_changed',
+                                          interval_seconds=.5, debounce_seconds=10)
+        self.assertFalse((await monitor.due(definition, now=0))[0])
+        await service.next_slide()
+        service._note_position({'presentation_index': None}, pushed=True)
+        self.assertFalse((await monitor.due(definition, now=1))[0])
+        self.assertFalse((await monitor.due(definition, now=10))[0])
+        due, event = await monitor.due(definition, now=11)
+        self.assertTrue(due)
+        self.assertEqual(event['slide_index'], 2)
+        self.assertFalse((await monitor.due(definition, now=12))[0])
+
+    async def test_recovery_does_not_invent_position_after_unreported_external_cue(self):
+        service = ProPresenterService(ProPresenterConfig())
+        service._status_stream = SimpleNamespace(connected=True)
+        service._note_position(position('sermon', 1), pushed=True)
+        service._note_position({'presentation_index': None}, pushed=True)
+        service.monitored_slide_index = AsyncMock(return_value={'presentation_index': None})
+        service._active_playlist_uuid = AsyncMock(return_value='sermon')
+        service.monitored_active_presentation = AsyncMock(return_value=document('sermon'))
+        result = await service.monitored_live_slide_index()
+        self.assertIsNone(result['presentation_index'])

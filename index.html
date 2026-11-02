@@ -1231,6 +1231,8 @@
 
     const thumbCache = Object.create(null);
     const thumbInflight = Object.create(null);
+    const thumbLoads = Object.create(null);
+    let thumbnailGeneration = 0;
     const thumbPollTimers = Object.create(null);
     const thumbTargets = Object.create(null);
     const dom = {};
@@ -1498,6 +1500,7 @@
     function clearThumbnailStateForNewPresentation(uuid) {
       if (currentPresentationUuid === uuid) return;
 
+      thumbnailGeneration++;
       Object.keys(thumbPollTimers).forEach(clearThumbPoll);
 
       Object.keys(thumbCache).forEach(key => {
@@ -1510,6 +1513,7 @@
       });
 
       Object.keys(thumbInflight).forEach(key => delete thumbInflight[key]);
+      Object.keys(thumbLoads).forEach(key => delete thumbLoads[key]);
       Object.keys(thumbTargets).forEach(key => delete thumbTargets[key]);
 
       currentPresentationUuid = uuid;
@@ -1541,6 +1545,17 @@
 
     async function loadThumbnail(uuid, index, options = {}) {
       const key = thumbnailKey(uuid, index);
+      if (thumbLoads[key]) return thumbLoads[key];
+      const request = decodeThumbnail(uuid, index, options).finally(() => {
+        if (thumbLoads[key] === request) delete thumbLoads[key];
+      });
+      thumbLoads[key] = request;
+      return request;
+    }
+
+    async function decodeThumbnail(uuid, index, options = {}) {
+      const generation = thumbnailGeneration;
+      const key = thumbnailKey(uuid, index);
 
       if (!options.force && thumbCache[key]) {
         return thumbCache[key];
@@ -1548,7 +1563,7 @@
 
       try {
         const blob = await fetchThumbnailBlob(uuid, index, { bust: options.bust === true });
-        if (currentPresentationUuid !== uuid) return null;
+        if (currentPresentationUuid !== uuid || thumbnailGeneration !== generation) return null;
         const url = URL.createObjectURL(blob);
         const oldCached = thumbCache[key];
         if (isPlaceholderBlob(blob) && oldCached && !oldCached.isPlaceholder) {
@@ -1563,7 +1578,7 @@
             throw error;
           }
         }
-        if (currentPresentationUuid !== uuid) {
+        if (currentPresentationUuid !== uuid || thumbnailGeneration !== generation) {
           URL.revokeObjectURL(url);
           return null;
         }
@@ -1615,7 +1630,8 @@
 
     function pollUntilThumbnailReady(uuid, index, delay = THUMBNAIL_POLL_MS) {
       const key = thumbnailKey(uuid, index);
-      clearThumbPoll(key);
+      // Reattaching an image must not postpone an existing refresh or retry.
+      if (thumbPollTimers[key]) return;
       let retryDelay = THUMBNAIL_POLL_MS;
 
       const run = async () => {
@@ -1894,8 +1910,14 @@
 
     }
 
+    let slideRenderSignature = null;
     function renderSlides(slides, state, settings) {
-      cleanupThumbTargets();
+      // Keep loaded images (and their downloads) attached during status polling.
+      const signature = JSON.stringify([slides, state, settings, pendingSelectedIndex]);
+      if (signature === slideRenderSignature && dom.slidesContainer.childElementCount) {
+        return dom.slidesContainer.querySelector(".slide-item.current");
+      }
+      slideRenderSignature = signature;
       dom.slidesContainer.replaceChildren();
 
       let currentSlideEl = null;
@@ -1910,6 +1932,7 @@
         dom.slidesContainer.appendChild(item);
       });
 
+      cleanupThumbTargets();
       return currentSlideEl;
     }
 

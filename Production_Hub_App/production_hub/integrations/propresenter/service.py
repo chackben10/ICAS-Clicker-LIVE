@@ -235,6 +235,29 @@ class ProPresenterService:
         cached = self._cached_monitor_value("slide_index", max_age=self._monitor_max_age())
         return cached if isinstance(cached, dict) else await self.slide_index()
 
+    async def monitored_live_slide_index(self) -> dict[str, Any]:
+        """Give automation timers the same guarded recovery as the clicker.
+
+        A missing HTTP position is not itself a cue change. Confirm the live
+        playlist identity before using a known position; clearing the playlist
+        or an unreported external cue must still cancel a pending timer.
+        """
+        data = await self.monitored_slide_index()
+        if self._has_slide_index(data):
+            self._note_position(data, pushed=False)
+            return data
+        known = self._known_position
+        if not known:
+            return data
+        uuid = await self._active_playlist_uuid(cached=True)
+        if not uuid or uuid.casefold() != known["uuid"].casefold():
+            return data
+        payload = await self.monitored_active_presentation()
+        if self._active_uuid(payload).casefold() != uuid.casefold():
+            return data
+        recovered = self._fill_missing_position(data, payload)
+        return recovered if self._position_fits(recovered, payload) else data
+
     async def slide_status(self) -> dict[str, Any]:
         """Return the rendered cue when ProPresenter exposes one."""
         data = await self.client.get_json("/status/slide")

@@ -71,7 +71,9 @@ async def trigger_snapshot(context: Any, trigger_type: str) -> tuple[str, dict[s
         }
 
     if trigger_type == "propresenter.slide_changed":
-        monitored = getattr(context.propresenter, "monitored_slide_index", None)
+        monitored = getattr(context.propresenter, "monitored_live_slide_index", None)
+        if monitored is None:
+            monitored = getattr(context.propresenter, "monitored_slide_index", None)
         data = await monitored() if monitored is not None else await context.propresenter.slide_index()
         index, uuid, name, total, remaining = _presentation_index(data)
         # An empty signature means ProPresenter currently has no active slide. It is

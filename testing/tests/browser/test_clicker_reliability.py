@@ -103,3 +103,48 @@ def test_estimated_position_is_highlighted_and_labelled(page, safe_web_base_url)
     page.evaluate('fetchStatus()')
     expect(page.locator('#statusText')).to_have_text('Slide 5 of 6')
     expect(page.locator('.slide-item.current.estimated')).to_have_count(0)
+
+
+@pytest.mark.browser
+def test_status_refresh_keeps_images_and_their_refresh_deadline(page, safe_web_base_url):
+    page.route('**/active-presentation', lambda route: route.fulfill(json=payload()))
+    page.route('**/thumbnail?*', lambda route: route.fulfill(body=image_bytes(), content_type='image/png'))
+    page.goto(safe_web_base_url+'/index.html')
+    page.wait_for_function("document.querySelector('.slide-thumb')?.naturalWidth === 220")
+    result = page.evaluate("""async () => {
+        const image = document.querySelector('.slide-thumb');
+        const timer = thumbPollTimers['sermon_0'];
+        for (let i = 0; i < 3; i++) await fetchStatus();
+        return {sameImage: image === document.querySelector('.slide-thumb'),
+                sameDeadline: timer === thumbPollTimers['sermon_0']};
+    }""")
+    assert result == {'sameImage': True, 'sameDeadline': True}
+
+
+@pytest.mark.browser
+def test_long_thumbnail_retry_survives_status_refreshes(page, safe_web_base_url):
+    attempts = []
+    def thumbnail(route):
+        attempts.append(1)
+        route.fulfill(body=(b'x' * 200 if len(attempts) < 4 else image_bytes()), content_type='image/png')
+    page.route('**/active-presentation', lambda route: route.fulfill(json=payload()))
+    page.route('**/thumbnail?*', thumbnail)
+    page.goto(safe_web_base_url+'/index.html')
+    page.wait_for_function("document.querySelector('.slide-thumb')?.naturalWidth === 220", timeout=15000)
+    assert len(attempts) >= 4
+
+
+@pytest.mark.browser
+def test_concurrent_thumbnail_users_share_one_decoded_image(page, safe_web_base_url):
+    page.route('**/active-presentation', lambda route: route.fulfill(json=payload()))
+    page.route('**/thumbnail?*', lambda route: route.fulfill(body=image_bytes(), content_type='image/png'))
+    page.goto(safe_web_base_url+'/index.html')
+    page.wait_for_function("document.querySelector('.slide-thumb')?.naturalWidth === 220")
+    assert page.evaluate("""async () => {
+        const results = await Promise.all(Array.from({length: 5}, () =>
+            loadThumbnail('sermon', 0, {force: true})));
+        const image = new Image();
+        image.src = results[0].url;
+        await image.decode();
+        return results.every(result => result.url === results[0].url) && image.naturalWidth === 220;
+    }""")
