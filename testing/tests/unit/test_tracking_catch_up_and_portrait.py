@@ -106,18 +106,26 @@ def pair(separation, suffix=0):
 
 
 def test_separation_then_regrouping_returns_to_a_tight_stable_two_shot():
-    frames = [pair(.05)]*40
-    frames += [pair(.05+i*.005,i//4) for i in range(32)]
-    frames += [pair(.205,8)]*40
-    wide_end = len(frames)+2
-    frames += [pair(.205-i*.005,9+i//4) for i in range(32)]
-    frames += [pair(.05,17)]*100
-    recording = run(frames)
+    # At Dev's rate while the camera moves (12/s, variable rate), the same
+    # walks and checks. At a fixed 4/s each tilt step overshot the 0.01 band
+    # and a still pair hunted forever; it passed only at this one spacing.
+    k = 3
+    frames = [pair(.05)]*40*k
+    frames += [pair(.05+i*.005/k,i//(4*k)) for i in range(32*k)]
+    frames += [pair(.205,8)]*40*k
+    wide_end = len(frames)+2*k
+    frames += [pair(.205-i*.005/k,9+i//(4*k)) for i in range(32*k)]
+    frames += [pair(.05,17)]*100*k
+    recording = run_scenario(scenario(
+        'dev-pursuit-and-portrait', frames, initial_pose=pose_framing(frames[0], occupancy=.83),
+        motion_easing_enabled=True, tracking_refinements_enabled=True,
+    ), decision_interval=1/12)
     assert all(len(s.target_ids) == 2 and len(s.ptz_detections) == 2 for s in recording.steps)
-    assert recording.steps[wide_end-1].zoom < recording.steps[40].zoom-200
+    assert recording.steps[wide_end-1].zoom < recording.steps[40*k].zoom-200
     assert recording.final.zoom > recording.steps[wide_end-1].zoom+500
-    assert recording.steps[wide_end+32+32].zoom == recording.final.zoom, 'Regrouping must settle within 8 seconds'
-    assert len({s.zoom for s in recording.steps[-40:]}) == 1
+    assert recording.steps[wide_end+(32+32)*k].zoom == recording.final.zoom, 'Regrouping must settle within 8 seconds'
+    assert len({s.zoom for s in recording.steps[-40*k:]}) == 1
+    assert {(s.pan_speed, s.tilt_speed) for s in recording.steps[-40*k:]} == {(50, 50)}
     for x,y,width,height in recording.final.ptz_detections:
         assert .03 < x and x+width < .97
         assert .02 < y < .20

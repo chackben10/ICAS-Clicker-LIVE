@@ -854,10 +854,8 @@ Tried and dropped:
 Open:
 
 - R's remaining wide stretches (110-135 s, 185 s) are the pair at opposite
-  sides of the stage: group framing fits both. The user wants the speaker
-  framed, not the pair. Arming locks everyone in the PTZ shot (by design,
-  for groups), so this is a product decision: for example, lock only the
-  operator's framed person, or drop a member who stays apart.
+  sides of the stage: group framing fits both. Decided below: pair mode
+  frames the pair.
 - P 143-148 s after the sprint: walking until 144 s, then the 2 s settle.
   A one-analysis dropout at 146.68 s is a target loss: a single lock has
   no brief-miss hold, so the camera stops and the controller restarts its
@@ -866,6 +864,52 @@ Open:
   was already back at centre (0.55 by 108.5 s). The way back is held
   by the post-escape ceiling (2668) and the creep.
 - P 114.5/117.5 s: head top 0.01 and -0.05 (cut) during the slow zoom-in.
+
+### Group zoom-in mirrors the zoom-out (the user, 2026-11-01)
+
+"If the ptz tracking is on pair mode, then it is for the pair, not just one
+speaker." And on the deliberate group creep: "i want similar logic for the
+zoom out and zoom in, especially in this framing only mode where we arent
+adding smoothing yet."
+
+A group now tightens the way it widens (`velocity_controller._pursue`): the
+same 300-unit ramp to the same top speed (`group_zoom_out_max_speed`, 20)
+and the same slew, easing to speed 2 at the end (`_GROUP_TIGHTEN_FINISH`),
+since an overshoot inward crops someone. One person's zoom-in is unchanged
+and was already roughly symmetric with their ordinary widening (both reach
+8; the creep's 5 is where the widening ramp is at that gap).
+
+Measured (6 seeds; the virtual metric scores only the shawl, so a correct
+pair shot of two people far apart still counts as "too wide"):
+
+| | 49a9706 | mirrored |
+|---|---|---|
+| Virtual R well framed | 78.2% | 81.9% |
+| Virtual R too wide | 18.6% | 15.2% |
+| Virtual R regathered pair (141 s) to a two-shot | ~25 s | ~9 s |
+| Virtual P / Q | 98.5 / 98.9% | identical |
+| Sunday groups framed (12 seeds) | 54.2% | 55.8% |
+| Sunday groups too wide (12 seeds) | 39% | 36% |
+| Sunday groups in frame (12 seeds) | 98.8% | 98.1% |
+| Sunday groups zoom pumps | 3.0/min | 3.7/min |
+| Sunday singles | 86.4% | 86.4% |
+
+The pumps are the damping pass's to take back. Finishing at 4 instead of 2
+framed Sunday groups more often (57.5%) but cost E 6 points and R 1.4.
+
+Kept (each one measured; removing them cost Sunday groups 4-7 points of
+framing and about 1 point of in-frame): the 2 s group guard, the 3 s
+settle after walking, the 2.5 s "tallest recent box" window, the 4 s room
+hold. They are now the remaining stalls: R 144-148 s (the window still
+holds the regathering's lower requests) and 187-195 s (the pair walking
+together stays at 0.3 of the frame until they stop).
+
+`test_separation_then_regrouping_returns_to_a_tight_stable_two_shot` now
+runs at Dev's rate while the camera moves (12/s) with the same walks and
+checks, plus a still-tail check. At a fixed 4/s each tilt step overshot
+the 0.01 correction band and a still pair hunted forever; 49a9706 did that
+too in 5 of 6 nearby spacings and passed at this one by luck. Dev never
+analyses at 4/s while the aim is moving (`motion_active`).
 
 ## Debugging tools (`testing/tools/ptz_debug/`)
 

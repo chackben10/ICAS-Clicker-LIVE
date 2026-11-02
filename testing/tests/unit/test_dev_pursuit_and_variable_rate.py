@@ -440,14 +440,29 @@ def test_zoom_waits_for_a_walker_to_settle_and_then_tightens_slowly():
 
 def test_a_long_zoom_in_closes_fast_and_creeps_only_at_the_end():
     # Virtual 10-25 P: at the creep the preacher shot took ~15 s to arrive
-    # after he reached the lectern. A pair keeps the creep throughout.
+    # after he reached the lectern.
     still = [(NormalizedRect(.44, .25, .12, .40), 3664)] * 120
     commands, zooms = _zoom_run(still, start=2900)
     assert max(commands) > 55
     near = [command for command, zoom in zip(commands, zooms) if zoom >= 3664 - 60 - 250]
     assert near and max(near) <= 55
-    group_commands, _ = _zoom_run(still, start=2900, group=True)
-    assert max(group_commands) <= 55
+
+
+def test_a_pair_tightens_the_way_it_widens():
+    # The user, 2026-11-01: "similar logic for the zoom out and zoom in". At
+    # the creep a regathered pair took 25 s to reach a two-shot (virtual
+    # 11-01 R, 141-166 s).
+    still = [(NormalizedRect(.44, .25, .12, .40), 3664)] * 120
+    pair, pair_zooms = _zoom_run(still, start=2900, group=True)
+    single, single_zooms = _zoom_run(still, start=2900)
+    widen_top = PtzAutomationConfig().group_zoom_out_max_speed
+    assert max(pair) - 50 >= widen_top - 2
+    # Easing to the slowest speed at the end, it stops where one person's does.
+    near = [command for command, zoom in zip(pair, pair_zooms) if zoom >= 3664 - 60 - 60]
+    assert near and max(near) - 50 <= widen_top / 3
+    assert abs(pair_zooms[-1] - single_zooms[-1]) <= 10
+    arrived = lambda zooms: next(i for i, zoom in enumerate(zooms) if zoom >= 3664 - 120)
+    assert arrived(pair_zooms) * 2 <= arrived(single_zooms)
 
 
 def test_a_pair_waits_longer_than_one_person_before_tightening():

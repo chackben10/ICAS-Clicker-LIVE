@@ -226,6 +226,7 @@
         "testing/tests/unit/test_body_anchors.py::test_ankles_follow_the_box_and_the_api_reports_them",
         "testing/tests/unit/test_sunday_packed_group.py::test_speaker_in_a_packed_group_keeps_the_lock",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_a_long_zoom_in_closes_fast_and_creeps_only_at_the_end",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_a_pair_tightens_the_way_it_widens",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_a_pair_waits_longer_than_one_person_before_tightening",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_hold_requests_do_not_hold_back_a_zoom_in",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_a_new_kind_of_shot_does_not_wait_out_the_old_requests",

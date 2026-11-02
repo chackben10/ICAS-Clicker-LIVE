@@ -91,6 +91,9 @@ _ZOOM_STOP = 30
 _ZOOM_IN_SETTLE_SECONDS = 2.0
 _GROUP_ZOOM_IN_SETTLE_SECONDS = 3.0
 _GROUP_HEADROOM = 0.12
+# A group's zoom-in ramps over the same span as its widening, down to this.
+_GROUP_ZOOM_RAMP = 300.0
+_GROUP_TIGHTEN_FINISH = 2.0
 # Body-box framing (user design, 2026-10-25): the head top sits HEADROOM
 # from the top of the frame; limbs (the full box) only claim room near an
 # edge, first by recomposing up to COMPOSE_LIMIT of the frame, then by
@@ -1210,18 +1213,27 @@ class SmoothPtzVelocityController:
             # A long way short (a preacher arriving at the lectern in a
             # walking shot) closes at full speed first: at the creep the
             # podium shot took ~15 s to arrive (virtual 10-25 P, 58-73 s).
-            # A group keeps the creep: tightening on a pair is what walks
-            # one of them out of the shot.
             # The last stretch keeps the creep: arriving fast overshot and
             # pumped back out (Sunday L).
-            far = 0.0 if group_tracking else min(
-                1.0, max(0.0, (tighten_limit - actual.zoom - _ZOOM_IN_CREEP_GAP) / _ZOOM_IN_FAST_GAP),
-            )
-            target_zoom = min(
-                target_zoom,
-                _ZOOM_IN_MAXIMUM_SPEED
-                + far * max(0.0, self._tighten_speed(config, now) - _ZOOM_IN_MAXIMUM_SPEED),
-            )
+            if group_tracking:
+                # A group tightens the way it widens (the user, 2026-11-01:
+                # "similar logic for the zoom out and zoom in"): the same
+                # ramp to the same top speed, easing to the slowest speed at
+                # the end, since overshooting in crops someone. At the creep
+                # a regathered pair took 25 s to reach a two-shot (virtual
+                # 11-01 R, 141-166 s).
+                ratio = min(1.0, max(0.0, (tighten_limit - actual.zoom) / _GROUP_ZOOM_RAMP))
+                top = float(config.group_zoom_out_max_speed)
+                target_zoom = _GROUP_TIGHTEN_FINISH + ratio * (top - _GROUP_TIGHTEN_FINISH)
+            else:
+                far = min(
+                    1.0, max(0.0, (tighten_limit - actual.zoom - _ZOOM_IN_CREEP_GAP) / _ZOOM_IN_FAST_GAP),
+                )
+                target_zoom = min(
+                    target_zoom,
+                    _ZOOM_IN_MAXIMUM_SPEED
+                    + far * max(0.0, self._tighten_speed(config, now) - _ZOOM_IN_MAXIMUM_SPEED),
+                )
             self._zoom_in_resting = False
         maximum_change = float(config.continuous_speed_slew_per_second) * elapsed
         widening = urgent_widen and (target_zoom < 0 or self._zoom_delta < 0)
@@ -1235,10 +1247,11 @@ class SmoothPtzVelocityController:
             # ease-out, which is what finds people again (Sunday Q).
             self._zoom_delta = 0.0
         else:
+            group_tightening = group_tracking and target_zoom > 0
             self._zoom_delta = _slew(
                 self._zoom_delta,
                 target_zoom,
-                max(1.0, maximum_change * (1.5 if widening else 0.55)),
+                max(1.0, maximum_change * (1.5 if widening or group_tightening else 0.55)),
             )
         if live_bounds is None and not lost and self._zoom_delta < 0:
             # Reached the lost-person bound: stop there.
