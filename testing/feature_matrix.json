@@ -251,7 +251,9 @@
         "testing/tests/unit/test_dev_corrected_scenes.py::test_a_still_camera_gets_its_boxes_back_unchanged",
         "testing/tests/unit/test_dev_corrected_scenes.py::test_hips_with_the_feet_below_the_frame_say_nothing_about_the_legs",
         "testing/tests/unit/test_dev_corrected_scenes.py::test_a_person_revealed_under_the_same_head_keeps_their_id",
-        "testing/tests/unit/test_dev_corrected_scenes.py::test_the_way_back_from_a_sprints_widening_is_not_a_creep"
+        "testing/tests/unit/test_dev_corrected_scenes.py::test_the_way_back_from_a_sprints_widening_is_not_a_creep",
+        "testing/tests/unit/test_dev_scan_scenes.py::test_a_pair_member_stepping_out_keeps_their_own_box",
+        "testing/tests/unit/test_dev_scan_scenes.py::test_a_blinking_pair_member_does_not_restart_the_group_zoom_wait"
       ],
       "features": [
         "propresenter",

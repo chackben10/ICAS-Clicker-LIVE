@@ -126,6 +126,7 @@ class PtzAutomationService:
         self._last_command = 0.0
         self._last_recommended: PtzMotorPose | None = None
         self._group_zoom_in_since: float | None = None
+        self._group_tightening_at = -1e9
         self._subject_lock = SubjectTargetLock(
             maximum_match_distance=config.automation.subject_lock_maximum_match_distance,
             maximum_locked_subjects=config.automation.maximum_locked_subjects,
@@ -1105,11 +1106,19 @@ class PtzAutomationService:
         Wait for two seconds of consistent tightening requests, then follow
         the live target without repeatedly delaying each motor increment.
         Widening requests always pass through immediately.
+
+        One member's detection blinking reads as a hold for a frame; that
+        restarted the wait every second or two, and a regathered pair stood
+        at a fifth of the frame for 20 s (virtual 11-01 R, 142-164 s). Only
+        a widening request, or half a second without a tightening one, does.
         """
 
-        if desired.zoom <= actual.zoom + self.config.automation.zoom_deadband_units:
-            self._group_zoom_in_since = None
+        deadband = self.config.automation.zoom_deadband_units
+        if desired.zoom <= actual.zoom + deadband:
+            if desired.zoom < actual.zoom - deadband or now - self._group_tightening_at > 0.5:
+                self._group_zoom_in_since = None
             return desired
+        self._group_tightening_at = now
         if self._group_zoom_in_since is None:
             self._group_zoom_in_since = now
         if now - self._group_zoom_in_since < 2.0:

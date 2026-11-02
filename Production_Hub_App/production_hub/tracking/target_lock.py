@@ -1002,6 +1002,7 @@ class SubjectTargetLock:
                     and source == "ptz"
                     and not same_source_id
                     and not _plausible_ptz_reacquisition(locked, candidate, distance, now)
+                    and not (not single_lock and _revealed_under_their_head(locked, candidate, own_prediction))
                 ):
                     continue
                 if crossing and not _plausible_after_crossing(locked, candidate, now):
@@ -1158,6 +1159,28 @@ def _plausible_ptz_reacquisition(
     if not _height_consistent(locked, candidate, _REACQUIRE_HEIGHT_RANGE[1]):
         return False
     return True
+
+
+def _revealed_under_their_head(
+    locked: _LockedSubject, candidate: _ReferenceCandidate, predicted: NormalizedRect,
+) -> bool:
+    """A group member stepping out from behind someone: taller than the
+    re-acquisition bound allows, but their head and their centre line are
+    where the lock's own are.
+
+    Two people a fifth of a frame apart make every detection contested, so
+    the gray jacket's own box, 1.65x taller as he stepped out at arm, had to
+    pass the 1.55x height bound and failed; the shawl's lock took it when
+    her detection blinked, and her own became a third lock -- a stale group
+    member that held the shot wide (virtual 11-01 R, seed 2, 4.6 s).
+    """
+
+    box = candidate.reference_bounds
+    return (
+        abs(box.y - predicted.y) <= _REVEAL_HEAD
+        and abs(box.center[0] - predicted.center[0]) <= _REVEAL_HEAD
+        and candidate.angular_height >= locked.ptz_reference_height
+    )
 
 
 def _looks_like_id_renewal(
@@ -1327,6 +1350,8 @@ _HEIGHT_SAMPLES = 4
 # reference units: a sprint is ~0.2/s, an ID handed to a neighbour jumps
 # 0.08 in one analysis.
 _ID_JUMP_BASE = 0.05
+# A revealed body keeps the head within this of where it was.
+_REVEAL_HEAD = 0.02
 _ID_JUMP_SPEED = 0.25
 _ID_JUMP_ALONG = 0.5
 _FRAME_EDGE = 0.01

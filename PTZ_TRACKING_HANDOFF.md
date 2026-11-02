@@ -805,6 +805,68 @@ Still open: P 78 s. Feet now sit at 0.72-0.87 of the frame (0c3b7d9:
 0.56-0.68). The remaining floor is the zoom holding while he walks: the
 framing asks for 3127-3189, and the lens stays at ~2900 until he stops.
 
+## 2026-11-01: scanned stage (the user's notes on fce652e)
+
+The virtual stage now uses the LiDAR scan: the stage is 2 m shallower and
+the PTZ lens narrower than the old model. The user flagged R at 142, 155,
+164 and 198 s ("should be zoomed in by now") and P at 110-114 and 146 s.
+
+Fixed:
+
+- R: two locks became three. At arm the gray jacket stepped out from
+  behind the front row; his own box grew 1.65x under the same head. The
+  pair stood a fifth of a frame apart, so every detection was contested
+  and had to pass the 1.55x re-acquisition height bound. His lock dropped
+  his box, the shawl's lock took it when her detection blinked, and her
+  own detection became a third lock. That stale member held the pair's
+  shot wide; it was the `ptz:3` with no detection behind it.
+  `_revealed_under_their_head` (groups only) now accepts a taller box
+  whose head top and centre line are within 0.02 of the lock's own.
+- Group zoom-in guard: one member's detection blinking is a single hold
+  frame, and that restarted the 2 s wait every second or two. Now only a
+  widening request, or 0.5 s with no tightening request, restarts it.
+
+Results (scanned stage, 3 seeds; Sunday replays, 6 seeds):
+
+| | fce652e | now |
+|---|---|---|
+| R in shot | 96.2% | 100% |
+| R well framed | 62.9% | 78.6% |
+| R too wide | 33.3% | 17.8% |
+| R s2 well framed | 36% | ~80% |
+| P, Q | | byte-identical |
+| Sunday singles framed | 86.4% | 86.4% |
+| Sunday groups framed | 53.8% | 53.9% |
+| Sunday groups in frame | 98.7% | 99.2% |
+| Sunday groups worst loss | 6.6 s | 2.5 s |
+
+`test_ptz_single_subject_golden` is unchanged.
+
+Tried and dropped:
+
+- The far-gap zoom ramp for groups. R rose to 80.5%, but Sunday groups'
+  too-wide share went 39 -> 41%, and it breaks
+  `test_a_long_zoom_in_closes_fast_and_creeps_only_at_the_end` ("a pair
+  keeps the creep").
+- The sprint-return speed after any escape. P did not improve: the hold
+  is the settle, not the speed.
+
+Open:
+
+- R's remaining wide stretches (110-135 s, 185 s) are the pair at opposite
+  sides of the stage: group framing fits both. The user wants the speaker
+  framed, not the pair. Arming locks everyone in the PTZ shot (by design,
+  for groups), so this is a product decision: for example, lock only the
+  operator's framed person, or drop a member who stays apart.
+- P 143-148 s after the sprint: walking until 144 s, then the 2 s settle.
+  A one-analysis dropout at 146.68 s is a target loss: a single lock has
+  no brief-miss hold, so the camera stops and the controller restarts its
+  zoom ramp. This is the tuned one-person loss path; not changed.
+- P 107-110 s: an edge escape's ease-out widened 2818 -> 2175 while he
+  was already back at centre (0.55 by 108.5 s). The way back is held
+  by the post-escape ceiling (2668) and the creep.
+- P 114.5/117.5 s: head top 0.01 and -0.05 (cut) during the slow zoom-in.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.
