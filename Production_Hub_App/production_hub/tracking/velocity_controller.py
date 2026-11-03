@@ -70,6 +70,14 @@ _SPEED_MINIMUM_SPAN = 0.2
 _IMAGE_EDGE = 0.015
 _ESCAPE_ZOOM_UNITS = 320
 _TIGHTEN_EDGE_MARGIN = 0.08
+# A head this close to the top while tightening is the tilt trailing the
+# zoom; for up to this long one person's zoom-in keeps its last target and
+# a group's holds.
+_HEAD_CUT_EDGE = 0.03
+_HEAD_CUT_SECONDS = 2.0
+# Zoom-in feed-forward to tilt measures the zoom over this window.
+_ZOOM_FEED_WINDOW = 0.4
+_ZOOM_FEED_SHARE = 0.5
 _HEADROOM_TRIGGER = 0.04
 _HEADROOM_TARGET = 0.07
 _CALM_TIME_CONSTANT = 0.30
@@ -230,6 +238,9 @@ class SmoothPtzVelocityController:
         self._rate_fit = [[0.0, 0.0], [0.0, 0.0]]
         self._rate_checked_at = -1e9
         self._zoom_request: float | None = None
+        # The last request to tighten, and when: what a zoom-in was heading for.
+        self._tight_request: float | None = None
+        self._tight_request_at = 0.0
         self._world_track: list[tuple[float, float, float]] = []
         self._zooming = False
         self._overfull_height: float | None = None
@@ -303,6 +314,7 @@ class SmoothPtzVelocityController:
         self._pose_history = []
         self._zoom_history = []
         self._zoom_request = None
+        self._tight_request = None
         self._zooming = False
         self._overfull_height = None
         self._zoom_requests = []
@@ -937,6 +949,21 @@ class SmoothPtzVelocityController:
             # never finishes either -- it crawls at speed 1 for seconds.
             creep_x = not walking_now and abs(x_error) < 2.0 * _CENTER_TOLERANCE_X
             creep_y = not walking_now and abs(y_error) < 2.0 * hold_y
+            if group_tracking or live_extent is not None:
+                # A zoom-in scales the picture about its centre, so a head
+                # held on its line drifts up at a rate the zoom sets. Tilt
+                # with it rather than after it: correcting only once the
+                # drift showed, the head sat at the top edge for 4 s of a
+                # zoom-in (virtual 11-01 R, 143-148 s). Not on a zoom-out:
+                # that moves the head toward the centre, which never cuts
+                # it, and tilting for it in a packed group put the camera
+                # on a neighbour (Sunday A, seed 5).
+                # Half of it: the whole drift tilted a speaker in a packed
+                # group onto a neighbour in 5 of 10 Sunday A excerpts (2 of
+                # 10 before, and at half).
+                grow = self._magnification(now - _ZOOM_FEED_WINDOW, now, actual)
+                rate = max(0.0, math.log(max(1e-6, grow)) / _ZOOM_FEED_WINDOW)
+                target_y += min(0.0, live_bounds.y + moved_y - 0.5) * rate * _ZOOM_FEED_SHARE
             # Headroom is not a centring preference: a head at the top edge
             # (someone standing back up, a tall subject) is cut off however
             # small the centre error, so it bypasses the band -- and acts on
@@ -1018,6 +1045,31 @@ class SmoothPtzVelocityController:
         self._aim_x = gain_pan * speed_model.picture_speed("pan", round(self._pan_delta), zoom)
         self._aim_y = -gain_tilt * speed_model.picture_speed("tilt", round(self._tilt_delta), zoom)
 
+        # A head at the top edge while the lens tightens is the tilt trailing
+        # the zoom, not a person grown too tall: the edge-touching box asked
+        # for a wider shot, the tightest-request window kept that for 2.5 s,
+        # and the zoom-in stopped for 5 s (the user on virtual 11-01 R,
+        # 147 s: "why did it stop zooming in just because it needed to pan
+        # up?"). Keep going where it was going while the tilt catches up.
+        # A group's top edge is its tallest member: pushing on through it
+        # cost the Sunday group replays framing, so a group holds instead --
+        # a hold is not remembered as a request, and the zoom-in resumes on
+        # the tighter requests as soon as the heads are back down.
+        if (
+            live_bounds is not None
+            and self._zoom_delta > 0
+            and desired.zoom < actual.zoom
+            and (live_extent or live_bounds).y <= _HEAD_CUT_EDGE
+            and not walk_confirmed
+            and not escaping
+            and self._tight_request is not None
+            and now - self._tight_request_at <= _HEAD_CUT_SECONDS
+        ):
+            desired = replace(
+                desired, zoom=actual.zoom if group_tracking else round(self._tight_request),
+            )
+        elif live_bounds is not None and desired.zoom - actual.zoom > _HOLD_REQUEST_UNITS:
+            self._tight_request, self._tight_request_at = float(desired.zoom), now
         # Calm zoom: the requested zoom follows box heights, which wobble;
         # live the lens was moving 64% of the time. Smooth the request, start
         # only when clearly off, and finish the move once started.

@@ -1865,6 +1865,9 @@ _DEV_GROUP_MINIMUM_WIDTH = 0.66
 
 _LEGS_SWITCH_SECONDS = 0.6
 _LEGS_IN_FRAME = 0.95
+# Legs show when the full box reaches this far from the hips to the feet;
+# a music stand hiding the shins still counts as hidden (user design).
+_LEGS_REACH = 0.7
 
 
 class _LegsVisibility:
@@ -1875,9 +1878,10 @@ class _LegsVisibility:
     calibration -- which said "not podium" for 8 s of a preacher standing
     at the pulpit (virtual 10-25 P, 58-66 s).
     Feet seen say legs visible, and so do hips seen with the feet they put
-    inside the frame; hips not seen where the person's proportions put them
-    inside the frame say hidden. Hips or feet below the frame (a tight shot)
-    say nothing: a preacher whose hips just cleared the pulpit from its step
+    inside the frame, if the person's box reaches toward those feet; hips
+    not seen where the person's proportions put them inside the frame, or a
+    box ending near the hips, say hidden. Hips or feet below the frame (a
+    tight shot) say nothing: a preacher whose hips just cleared the pulpit from its step
     read as legs seen, and the podium shot zoomed out 3427 -> 2935 at arm to
     fit feet behind it, then back in (virtual 10-25 P, 5.5 s: "why did this
     fast motion start"). Either way it must hold for SWITCH seconds: walking
@@ -1903,7 +1907,18 @@ class _LegsVisibility:
         if body.ankle_y is not None and "ankle_y" not in body.estimated:
             evidence = False
         elif body.hip_y is not None and "hip_y" not in body.estimated:
-            evidence = False if feet < 1.0 else None
+            # Hips seen and the feet they imply inside the frame: the legs
+            # show only if the person's own box reaches down toward those
+            # feet. At the lectern it stopped at the hips while the estimate
+            # put the feet at 0.97 of the frame, and the shot stayed
+            # full-length (the user on virtual 10-25 P: "it is still really
+            # zoomed out here", "moving back for no reason", "doesnt zoom
+            # into podium mode").
+            if feet >= 1.0:
+                evidence = None
+            else:
+                reach = subject.extent.y + subject.extent.height
+                evidence = reach < body.hip_y + _LEGS_REACH * (feet - body.hip_y)
         elif (
             body.head_top is not None
             and "head_top" not in body.estimated

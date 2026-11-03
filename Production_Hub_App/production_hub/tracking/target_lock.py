@@ -61,6 +61,10 @@ class _LockedSubject:
     ptz_seen_monotonic: float = 0.0
     ptz_reference_height: float = 0.0  # angular (see _ReferenceCandidate)
     ptz_height_samples: int = 0
+    # The same height learned slowly. Identity scoring compares against it,
+    # so the few seconds a lock spends on the wrong person do not teach it
+    # that person's height.
+    ptz_slow_height: float = 0.0
     audience_verified: bool = False
     # Strict identity: someone crossing in front (overlap, or a box that
     # swells as two people merge) makes the detector ID worthless; match
@@ -284,6 +288,10 @@ class SubjectTargetLock:
                         else locked.ptz_reference_height + (height - locked.ptz_reference_height) * 0.2
                     )
                     locked.ptz_height_samples += 1
+                    locked.ptz_slow_height = (
+                        height if locked.ptz_slow_height <= 0
+                        else locked.ptz_slow_height + (height - locked.ptz_slow_height) * _SLOW_HEIGHT_ALPHA
+                    )
             if audience_match is not None:
                 locked.audience_track_id = audience_match.subject.track_id
                 if locked.audience_verified:
@@ -402,13 +410,19 @@ class SubjectTargetLock:
     def _formation_order(
         self,
         candidates: list[_ReferenceCandidate],
+        locked: Iterable[_ReferenceCandidate] = (),
     ) -> list[_ReferenceCandidate]:
         """Left to right, and never more people than the operator wants framed.
 
         Over the cap the most confident, most central people win: a shot of
         four is a stage-wide shot, not the group the operator pointed at.
+        Someone in the foreground below the stage is not in the group either:
+        a front-row listener locked at arm later handed their lock to a
+        crosser, and the pair's shot followed them into the pews (virtual
+        11_crowd_duo, every seed; the user: "why is this too zoomed out").
         """
 
+        candidates = _without_the_audience_below(candidates, locked)
         if len(candidates) > self.maximum_locked_subjects:
             candidates = sorted(
                 candidates,
@@ -464,9 +478,10 @@ class SubjectTargetLock:
             and not self._overlaps_existing_lock(candidate, now)
         ]
         room = self.maximum_locked_subjects - len(self._locks)
-        for candidate in self._formation_order(arrivals)[:room]:
+        admitted = self._formation_order(arrivals, ptz_matches.values())[:room]
+        for candidate in admitted:
             self._append_lock(candidate, now)
-        return min(len(arrivals), room)
+        return len(admitted)
 
     def _overlaps_existing_lock(
         self,
@@ -632,11 +647,34 @@ class SubjectTargetLock:
             ):
                 unseen = max(0.0, now - locked.ptz_seen_monotonic)
                 allowance += min(_REACQUIRE_SPEED_CHANGE * unseen, _REACQUIRE_SPEED_CHANGE_MAX)
+            # Just after someone crossed them the lock's own speed is stale
+            # (it held still while the crossing was unresolved), so a
+            # speaker who set off as a musician stepped in behind them read
+            # as a stranger moving where a still person stood, and the
+            # musician got the lock (virtual 10_crowd_single, 77 s). Their
+            # height still tells them apart.
+            if (
+                velocity is not None
+                and 0.0 < locked.crossing_until
+                and now - locked.crossing_until < _AFTER_CROSSING_SECONDS
+                and _height_matches(locked, candidate)
+            ):
+                velocity = None
             if velocity is not None and abs(velocity[0] - locked.velocity_x) > allowance:
                 locked.pending_ptz_track_id = None
                 locked.pending_ptz_frames = 0
                 continue
-            if _looks_like_id_renewal(locked, candidate, ptz_matches, now):
+            # A renewal is a new ID. Someone the PTZ saw beside the speaker
+            # under an ID of their own is not the speaker renewed, however
+            # close: a musician 0.05 away took the lock when the speaker's
+            # box blinked as he set off (virtual 10_crowd_single, 38.5 s).
+            # A group's members trade IDs among themselves; holding them to
+            # this cost the Sunday group replays 3.5 points of framing.
+            since = self._ptz_steady.get(track, (now, []))[0]
+            fresh = len(self._locks) > 1 or since >= locked.ptz_seen_monotonic
+            if fresh and _looks_like_id_renewal(
+                locked, candidate, ptz_matches, now,
+            ):
                 locked.pending_ptz_track_id = None
                 locked.pending_ptz_frames = 0
                 confirmed[locked.lock_id] = candidate
@@ -1013,12 +1051,35 @@ class SubjectTargetLock:
                         / max(predicted.area, 1e-6)
                     )
                 )
+                id_bonus = 0.10 if same_source_id else 0.0
+                if self.strict_identity and source == "ptz":
+                    # A remembered ID now on someone clearly shorter has
+                    # been handed to the person standing behind them (B
+                    # stopping in front of a musician, virtual 11_crowd_duo,
+                    # 48 s): it does not outvote the person's real box.
+                    id_bonus *= _id_bonus_share(locked, candidate)
                 score = (
                     distance
                     + min(1.5, size_error) * 0.035
                     - iou * 0.10
-                    - (0.10 if same_source_id else 0.0)
+                    - id_bonus
                 )
+                if (
+                    self.strict_identity and source == "ptz" and single_lock
+                    and now < locked.crossing_until + _AFTER_CROSSING_SECONDS
+                ):
+                    # Two people where one was, a moment after they
+                    # overlapped: position cannot tell them apart, height
+                    # can (the speaker 20% taller than the musician behind
+                    # him, virtual 10_crowd_single, 77 s). Only shorter
+                    # counts: taller is more of the same person showing,
+                    # stepping out from behind the front row (Sunday A).
+                    # Only around a crossing: a speaker who sat or bent down
+                    # lost the lock to a neighbour of their old height
+                    # (Sunday K, 63 s). Groups keep their own geometry
+                    # (`_contested_candidates`); height there lost the pair
+                    # more often.
+                    score += _height_penalty(locked, candidate)
                 pairs.append((score, locked.lock_id, candidate_index))
 
         return {
@@ -1277,6 +1338,67 @@ def _height_consistent(
     return _REACQUIRE_HEIGHT_RANGE[0] <= ratio <= upper
 
 
+def _shortfall(locked: _LockedSubject, candidate: _ReferenceCandidate) -> float | None:
+    """How much shorter (log) the candidate is than the locked person's
+    slowly learned height; 0 when taller. None when unknown, or when the box
+    is cut at the top or bottom of the frame and so reads short."""
+
+    if (
+        locked.ptz_height_samples < _HEIGHT_SAMPLES
+        or locked.ptz_slow_height <= 0.0
+        or candidate.angular_height <= 0.0
+    ):
+        return None
+    box = candidate.subject.bounds
+    if box.y <= _FRAME_EDGE or box.y + box.height >= 1.0 - _FRAME_EDGE:
+        return None
+    return max(0.0, math.log(locked.ptz_slow_height / candidate.angular_height))
+
+
+def _height_matches(locked: _LockedSubject, candidate: _ReferenceCandidate) -> bool:
+    if _shortfall(locked, candidate) is None:
+        return False
+    return abs(math.log(candidate.angular_height / locked.ptz_slow_height)) <= _HEIGHT_MATCH
+
+
+def _height_penalty(locked: _LockedSubject, candidate: _ReferenceCandidate) -> float:
+    shortfall = _shortfall(locked, candidate)
+    return 0.0 if shortfall is None else _HEIGHT_WEIGHT * min(_HEIGHT_CAP, shortfall)
+
+
+def _id_bonus_share(locked: _LockedSubject, candidate: _ReferenceCandidate) -> float:
+    """All of the remembered-ID bonus within FULL of the person's height,
+    none past NONE shorter."""
+
+    shortfall = _shortfall(locked, candidate)
+    if shortfall is None:
+        return 1.0
+    return max(0.0, min(1.0, (_ID_SHARE_NONE - shortfall) / (_ID_SHARE_NONE - _ID_SHARE_FULL)))
+
+
+def _without_the_audience_below(
+    candidates: list[_ReferenceCandidate], locked: Iterable[_ReferenceCandidate] = (),
+) -> list[_ReferenceCandidate]:
+    """Drop people whose head is below the middle of the tallest person in
+    the PTZ shot and who are much shorter: the front row in the foreground.
+    Someone seated beside a standing speaker keeps their head near the
+    speaker's chest and stays."""
+
+    boxes = [item.subject.bounds for item in (*candidates, *locked)]
+    if not boxes:
+        return candidates
+    tallest = max(boxes, key=lambda box: box.height)
+    below = tallest.y + tallest.height * _AUDIENCE_HEAD_BELOW
+    return [
+        item
+        for item in candidates
+        if not (
+            item.subject.bounds.y > below
+            and item.subject.bounds.height < tallest.height * _AUDIENCE_HEIGHT
+        )
+    ]
+
+
 def _offset_consistent(
     locked: _LockedSubject, ptz: _ReferenceCandidate, audience: _ReferenceCandidate,
 ) -> bool:
@@ -1355,6 +1477,22 @@ _REVEAL_HEAD = 0.02
 _ID_JUMP_SPEED = 0.25
 _ID_JUMP_ALONG = 0.5
 _FRAME_EDGE = 0.01
+# Identity by height (strict, PTZ). The slow height has a time constant of
+# about 4 s at 12 analyses a second.
+_SLOW_HEIGHT_ALPHA = 0.02
+# Around a crossing a lone lock's match costs this much per unit of log
+# height shortfall, up to CAP: 20% shorter costs ~0.055.
+_HEIGHT_WEIGHT = 0.25
+_HEIGHT_CAP = 0.5
+# Height agreeing within this (log) excuses a stale speed after a crossing.
+_HEIGHT_MATCH = 0.12
+_AFTER_CROSSING_SECONDS = 1.0
+_ID_SHARE_FULL = 0.08
+_ID_SHARE_NONE = 0.20
+# Arm-time roster: a head below this fraction of the tallest person's box,
+# on someone shorter than this fraction of them, is the audience in front.
+_AUDIENCE_HEAD_BELOW = 0.5
+_AUDIENCE_HEIGHT = 0.6
 
 
 def _best_assignment(pairs: list[tuple[float, int, int]]) -> dict[int, int]:

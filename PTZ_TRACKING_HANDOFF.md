@@ -911,6 +911,111 @@ the 0.01 correction band and a still pair hunted forever; 49a9706 did that
 too in 5 of 6 nearby spacings and passed at this one by luck. Dev never
 analyses at 4/s while the aim is moving (`motion_active`).
 
+## 2026-11-02: crowds, the lectern, and zooming in under a head (the user's notes on 99b6cb4)
+
+The user kept the mirrored group zoom-in (99b6cb4) and asked for crowd
+tracking and their notes to be fixed. Notes, in `notes.json` in each
+virtual-stage run folder:
+- crowd single s1: "lost the correct subject" (82 s), "should be
+  following the subject" (119 s), "wrong subject" (138, 160, 165 s);
+- crowd duo s0: "why is this too zoomed out" (12 s), "not focused on the
+  actual speakers" (89 s), "not following actual speaker" (176 s);
+- P s0: "it is still really zoomed out here" (16 s), "moving back for no
+  reason" (36 s), "doesnt zoom into podium mode" (72 s);
+- R s0: "why did it stop zooming in just because it needed to pan up?"
+  (147 s).
+
+What was wrong, and the change for each:
+- **Front row locked at arm** (duo, every seed). The arm roster now drops
+  anyone whose head is below the middle of the tallest person and who is
+  under 0.6 of their height (`_without_the_audience_below`).
+- **The musician behind the speaker** (crowd single 77 s, every seed).
+  When they overlapped, the detector swapped their IDs. The lock stayed on
+  the spot with the shorter musician, because the speaker's box, moving
+  away, failed the "moving where a still person stood" rule.
+  - Around a crossing (until 1 s after), a lone lock's match now costs a
+    candidate's height shortfall against a slowly learned height (about
+    4 s). Only shorter counts.
+  - After a crossing, a height-matching candidate is excused the speed
+    check.
+- **The renewal that wasn't** (crowd single seed 2, 38.5 s). The speaker's
+  box blinked and a musician 0.04 away, under her own long-standing ID,
+  read as his ID renewed. For a lone lock a renewal must now be a new track.
+- **An ID handed to the person behind** (duo, 48 s). The remembered-ID
+  bonus shrinks for a box clearly shorter than the person (none past 20%
+  shorter). Duo on A and B: 35.7% with it, 31.4% without.
+- **The lectern** (P). The hips were seen and the feet they imply were
+  inside the frame, so the legs read as visible. But the detector's box
+  stopped at the lectern (0.53, against feet at 0.97). Legs now count as
+  visible only if the box reaches 70% of the way from the hips to those
+  feet (`_LEGS_REACH`), so a music stand hiding the shins also gives the
+  preacher view. P now holds the operator's 3400 preacher shot from arm,
+  with no move back at 32-38 s, and returns to it at the lectern
+  (60-72 s).
+- **The zoom-in stopping under a head** (R 143-148 s).
+  - The cause: zooming in lifted the head to the top edge. The edge rule
+    asked for 8% wider, the 2.5 s tightest-request window kept that, and
+    the zoom stopped at 2225 of 3100 for 5 s.
+  - Now, while a head is at the top during a zoom-in, one person's zoom-in
+    keeps its last tight target, and a group holds. A hold is not
+    remembered as a request, so the zoom-in resumes once the heads are down.
+  - Tilt also gets half the zoom-in's drift as feed-forward:
+    (head − 0.5) × the zoom rate, zoom-in only.
+
+Results against 99b6cb4 (virtual, 6 seeds; Sunday, 6 seeds; all
+sequential runs):
+
+| | 99b6cb4 | now |
+|---|---|---|
+| crowd single in shot / on the speaker | 71.6% / 48.8% | 82.4% / 62.2% |
+| crowd single on someone else | 72 s | 50 s |
+| crowd duo in shot / on A and B | 77.2% / 46.6% | 66.6% / 35.7% |
+| crowd duo on someone else | 166 s | 113 s |
+| P in shot / zoom pumps | 99.2% / 3.5 min⁻¹ | 99.2% / 2.2 min⁻¹ |
+| R in shot / zoom pumps | 99.6% / 5.0 min⁻¹ | 99.4% / 4.0 min⁻¹ |
+| R zoom at 147 s (seeds 0/1/2) | 2225 / 2142 / 2319 | 3263 / 3400 / 2196 |
+| Sunday singles framed (K) | 86.4% (78%) | 86.2% (73%) |
+| Sunday groups framed | 55.5% | 53.5% |
+
+The P "well framed" figure fell (98.5% → 94.9%) because the metric's
+target is the full-length shot and P now gets the preacher view the user
+asked for. The duo's in-shot fell because the front-row lock had held a
+wide three-person shot that caught A and B by accident.
+
+Sunday K: one event at about 82 s (the speaker walking quickly out to the
+right) loses him for about 22 s in 6 of 12 seeds before and in 10 of 12
+now. Both the height term and the zoom changes tip it. Applying the height
+term everywhere, instead of only around crossings, brought K down to 66%.
+Sunday A is 100% throughout. `test_sunday_packed_group` passes.
+
+Tried and dropped (measured):
+- Keeping a track confirmed during a crossing: a packed group's crossing
+  flag never lapses, so it was trusted indefinitely (Sunday A, 63%).
+- Ignoring the Audience update while a crossing is unresolved: in Sunday A
+  that update is what drags the lock back to the speaker (87%).
+- Height for groups: the duo was worse.
+- Height when taller: a speaker stepping out from behind someone grows in
+  frame (Sunday A).
+- Full-strength feed-forward: a packed-group speaker was lost in 5 of 10
+  excerpts (2 of 10 before, 2 at half strength). Zoom-out feed-forward:
+  Sunday A seed 5.
+- The renewal rule in groups: group members trade IDs (Sunday groups −3.5).
+- Pushing a group's zoom-in on through a head at the top: Sunday groups.
+
+Still open:
+- Crowd duo: the pair splitting at a walk outruns the widening (47 s), and
+  the B lock follows the musician B stops in front of.
+- Crowd single: the aisle with the usher (117 s; same height and position,
+  no cue left without appearance) and the group crossings (from 140 s).
+- R seed 2 still holds at 2196 through 145-148 s.
+
+Tooling pitfall: `sunday_closed_loop.py suite` writes
+`PATHS_DIR/results/LABEL/`, so runs in parallel under one label overwrite
+each other's results. Use a distinct label per run.
+New test file: `test_dev_crowd_and_zoom_notes.py`; each test fails with its
+change switched off. `test_dev_corrected_scenes.py`'s legs test now uses a
+box reaching the feet for "visible", plus the box-at-the-hips case.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.

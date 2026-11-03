@@ -54,10 +54,10 @@ def test_a_still_camera_gets_its_boxes_back_unchanged():
     assert _aligned(build_geometry(), high, tall) == expected
 
 
-def _legs(hip_y, *, ankle_y=None):
+def _legs(hip_y, *, ankle_y=None, bottom=.63):
     body = BodyAnchors(head_x=.50, head_y=.19, head_top=.15, shoulder_x=.50, shoulder_y=.26,
                        hip_x=.50, hip_y=hip_y, ankle_x=None if ankle_y is None else .50, ankle_y=ankle_y)
-    subject = TrackedSubject(1, NormalizedRect(.40, .15, .20, .48), .9, True, 10, 0.0, body=body)
+    subject = TrackedSubject(1, NormalizedRect(.40, .15, .20, bottom - .15), .9, True, 10, 0.0, body=body)
     snapshot = TrackingSnapshot(VideoSourceKey.PTZ, subjects=(subject,))
     return _widened_to_extent(_with_body_boxes(snapshot, podium=False, full_width=False))
 
@@ -67,9 +67,13 @@ def test_hips_with_the_feet_below_the_frame_say_nothing_about_the_legs():
     # at 1.08 are behind it. Read as legs seen, the podium shot zoomed out
     # to fit them (3427 -> 2935) and back in when the hips dropped.
     assert _LegsVisibility().update(_legs(.63), 10.0) is None
-    # Hips that put the feet in the picture, or feet seen, still say visible.
-    assert _LegsVisibility().update(_legs(.45), 10.0) is False
+    # Hips that put the feet in the picture with the box reaching them, or
+    # feet seen, still say visible.
+    assert _LegsVisibility().update(_legs(.45, bottom=.73), 10.0) is False
     assert _LegsVisibility().update(_legs(.63, ankle_y=.92), 10.0) is False
+    # The same hips with the box ending well short of those feet: something
+    # hides the legs (2026-11-02, the lectern in virtual P).
+    assert _LegsVisibility().update(_legs(.45), 10.0) is True
 
 
 def test_a_person_revealed_under_the_same_head_keeps_their_id():
