@@ -9,7 +9,11 @@
         "testing/tests/unit/test_clicker_presentation_reliability.py::PresentationReliabilityTests",
         "testing/tests/unit/test_clicker_presentation_reliability.py::MissingPositionTests",
         "testing/tests/unit/test_clicker_presentation_reliability.py::ThumbnailReliabilityTests",
-        "testing/tests/unit/test_clicker_presentation_reliability.py::FocusTimerRecoveryTests"
+        "testing/tests/unit/test_clicker_presentation_reliability.py::FocusTimerRecoveryTests",
+        "testing/tests/unit/test_presentation_arrangements.py::test_selected_arrangement_preserves_repeats_notes_and_disabled_cues",
+        "testing/tests/unit/test_presentation_arrangements.py::test_live_and_library_reads_both_apply_selected_arrangement",
+        "testing/tests/unit/test_presentation_arrangements.py::test_master_and_older_responses_still_work_and_invalid_arrangements_fail_closed",
+        "testing/tests/unit/test_presentation_arrangements.py::test_arrangement_switch_invalidates_thumbnail_cache_and_inflight_images"
       ],
       "features": [
         "health",
@@ -200,7 +204,11 @@
         "testing/tests/unit/test_safe_zone_tracking.py::test_easing_brakes_before_reversing_and_ramps_in_and_out",
         "testing/tests/unit/test_safe_zone_tracking.py::test_safe_zone_controller_eases_stops_and_preserves_zoom",
         "testing/tests/unit/test_safe_zone_tracking.py::test_delayed_feedback_step_settles_without_losing_subject",
-        "testing/tests/unit/test_safe_zone_tracking.py::test_safe_zone_brisk_walk_keeps_single_and_group_visible"
+        "testing/tests/unit/test_safe_zone_tracking.py::test_safe_zone_brisk_walk_keeps_single_and_group_visible",
+        "testing/tests/unit/test_presentation_arrangements.py::test_selected_arrangement_preserves_repeats_notes_and_disabled_cues",
+        "testing/tests/unit/test_presentation_arrangements.py::test_live_and_library_reads_both_apply_selected_arrangement",
+        "testing/tests/unit/test_presentation_arrangements.py::test_master_and_older_responses_still_work_and_invalid_arrangements_fail_closed",
+        "testing/tests/unit/test_presentation_arrangements.py::test_arrangement_switch_invalidates_thumbnail_cache_and_inflight_images"
       ],
       "features": [
         "propresenter",
@@ -223,7 +231,9 @@
         "testing/tests/browser/test_clicker_reliability.py::test_estimated_position_is_highlighted_and_labelled",
         "testing/tests/browser/test_clicker_reliability.py::test_status_refresh_keeps_images_and_their_refresh_deadline",
         "testing/tests/browser/test_clicker_reliability.py::test_long_thumbnail_retry_survives_status_refreshes",
-        "testing/tests/browser/test_clicker_reliability.py::test_concurrent_thumbnail_users_share_one_decoded_image"
+        "testing/tests/browser/test_clicker_reliability.py::test_concurrent_thumbnail_users_share_one_decoded_image",
+        "testing/tests/browser/test_clicker_reliability.py::test_arrangement_switch_refreshes_images_for_the_same_song",
+        "testing/tests/browser/test_clicker_reliability.py::test_arranged_song_keeps_repeated_cues_and_uses_arrangement_index"
       ],
       "features": [
         "index.html",

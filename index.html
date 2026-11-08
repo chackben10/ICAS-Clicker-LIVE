@@ -1233,6 +1233,7 @@
     const thumbInflight = Object.create(null);
     const thumbLoads = Object.create(null);
     let thumbnailGeneration = 0;
+    let currentThumbnailArrangement = "";
     const thumbPollTimers = Object.create(null);
     const thumbTargets = Object.create(null);
     const dom = {};
@@ -1497,8 +1498,10 @@
       });
     }
 
-    function clearThumbnailStateForNewPresentation(uuid) {
-      if (currentPresentationUuid === uuid) return;
+    function clearThumbnailStateForNewPresentation(uuid, arrangement = "") {
+      if (currentPresentationUuid === uuid && currentThumbnailArrangement === arrangement) return;
+      currentThumbnailArrangement = arrangement;
+      slideRenderSignature = null;
 
       thumbnailGeneration++;
       Object.keys(thumbPollTimers).forEach(clearThumbPoll);
@@ -2249,7 +2252,7 @@
       const name = String(presentation?.id?.name || libraryPreview.name || "Untitled Song");
       const slides = getSlidesFromPresentation(presentation);
 
-      clearThumbnailStateForNewPresentation(uuid);
+      clearThumbnailStateForNewPresentation(uuid, presentation?.arrangement_version || presentation?.current_arrangement || "");
       dom.presentationName.textContent = name;
       const slideCount = `${slides.length} ${slides.length === 1 ? "slide" : "slides"}`;
       if (clickerPresentationActivationEnabled === false) {
@@ -2733,7 +2736,7 @@
           ? presentationResponse.presentation_mode !== "live"
           : indexValue === null;
 
-        clearThumbnailStateForNewPresentation(uuid);
+        clearThumbnailStateForNewPresentation(uuid, presentation?.arrangement_version || presentation?.current_arrangement || "");
 
         dom.presentationName.textContent = name;
         updateStatusText(indexValue, totalSlides, focused, estimated);

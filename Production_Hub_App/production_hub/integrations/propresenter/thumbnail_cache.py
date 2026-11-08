@@ -30,7 +30,14 @@ class ThumbnailCache:
         self.config = config
         self._cache: dict[tuple[str, int, str], ThumbnailEntry] = {}
         self._inflight: dict[tuple, asyncio.Task] = {}
+        self._generations: dict[str, int] = {}
         self._limits: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+
+    def invalidate(self, uuid: str) -> None:
+        self._generations[uuid] = self._generations.get(uuid, 0) + 1
+        for key in list(self._cache):
+            if key[0] == uuid:
+                self._cache.pop(key, None)
 
     def _ttl(self, tier: str) -> float:
         return self.config.high_cache_ttl_seconds if tier == "high" else self.config.low_cache_ttl_seconds
@@ -56,15 +63,16 @@ class ThumbnailCache:
         if cached:
             return cached
         loop = asyncio.get_running_loop()
-        key = (loop, uuid, index, tier)
+        generation = self._generations.get(uuid, 0)
+        key = (loop, uuid, index, tier, generation)
         task = self._inflight.get(key)
         if task is None:
-            task = loop.create_task(self._fetch(uuid, index, tier))
+            task = loop.create_task(self._fetch(uuid, index, tier, generation))
             self._inflight[key] = task
             task.add_done_callback(lambda done: self._inflight.pop(key, None))
         return await asyncio.shield(task)
 
-    async def _fetch(self, uuid: str, index: int, tier: str) -> ThumbnailEntry:
+    async def _fetch(self, uuid: str, index: int, tier: str, generation: int) -> ThumbnailEntry:
         loop = asyncio.get_running_loop()
         limit = self._limits.setdefault(loop, asyncio.Semaphore(3))
         quality = self.config.high_quality if tier == "high" else self.config.low_quality
@@ -86,5 +94,7 @@ class ThumbnailCache:
             stale = self._cache.get((uuid, index, tier))
             if stale and time.time() - stale.stored_at <= self.config.high_cache_ttl_seconds:
                 return stale
+            return ThumbnailEntry(TRANSPARENT_PNG, "image/png", time.time(), tier)
+        if generation != self._generations.get(uuid, 0):
             return ThumbnailEntry(TRANSPARENT_PNG, "image/png", time.time(), tier)
         return self.put(uuid, index, body, f"image/{self.config.image_format}", tier)

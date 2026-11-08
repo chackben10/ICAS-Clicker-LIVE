@@ -38,6 +38,7 @@ class ProPresenterService:
         self._position_events = 0
         self._known_position: dict[str, Any] | None = None
         self._pending_press: dict[str, Any] | None = None
+        self._arrangement_versions: dict[str, str] = {}
 
     @staticmethod
     def _cue_signature(path: str, data: Any) -> str:
@@ -183,9 +184,49 @@ class ProPresenterService:
         await self.client.get_json("/presentation/slide_index")
         return True
 
+    def _arranged_presentation(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Expand ProPresenter's master groups into the selected cue sequence.
+
+        Thumbnail and trigger indices already address the selected arrangement.
+        Repeated groups must therefore remain repeated, including disabled cues.
+        Never mutate a cached/raw response or expand an already expanded one.
+        """
+        presentation = payload.get("presentation")
+        if not isinstance(presentation, dict) or presentation.get("arrangement_applied"):
+            return payload
+        selected = presentation.get("current_arrangement")
+        arrangements = presentation.get("arrangements")
+        if not selected or not isinstance(arrangements, list):
+            return payload
+        arrangement = next((a for a in arrangements
+                            if str((a.get("id") or {}).get("uuid", "")).casefold() == str(selected).casefold()), None)
+        if arrangement is None:
+            raise ValueError("ProPresenter did not return the selected arrangement")
+        groups = presentation.get("groups") or []
+        by_uuid = {str(g.get("uuid", "")).casefold(): g for g in groups}
+        order = arrangement.get("groups")
+        if not isinstance(order, list) or any(str(key).casefold() not in by_uuid for key in order):
+            raise ValueError("ProPresenter returned an incomplete arrangement")
+        ordered = [by_uuid[str(key).casefold()] for key in order]
+        version = str(selected) + ":" + ",".join(str(key) for key in order)
+        uuid = self._active_uuid(payload)
+        if uuid and self._arrangement_versions.get(uuid) != version:
+            if uuid in self._arrangement_versions and self._known_position and self._known_position["uuid"].casefold() == uuid.casefold():
+                # The same numeric position can mean another cue after switching
+                # arrangements. Wait for a fresh report instead of guessing.
+                self._known_position = None
+                self._pending_press = None
+            self.thumbnails.invalidate(uuid)
+            self._arrangement_versions[uuid] = version
+        return {**payload, "presentation": {
+            **presentation, "groups": ordered,
+            "total_cues": sum(len(g.get("slides") or []) for g in ordered),
+            "arrangement_applied": True, "arrangement_version": version,
+        }}
+
     async def active_presentation(self) -> dict[str, Any]:
         data = await self.client.get_json("/presentation/active")
-        return self._cache_monitor_value("active_presentation", data)
+        return self._cache_monitor_value("active_presentation", self._arranged_presentation(data))
 
     async def monitored_active_presentation(self) -> dict[str, Any]:
         cached = self._cached_monitor_value(
@@ -215,7 +256,7 @@ class ProPresenterService:
                 raise exc
         if self._active_uuid(payload).casefold() != uuid.casefold():
             raise ValueError("ProPresenter returned a different presentation than requested")
-        return payload
+        return self._arranged_presentation(payload)
 
     async def focused_playlist(self) -> dict[str, Any]:
         return await self.client.get_json("/playlist/focused")
@@ -461,6 +502,7 @@ class ProPresenterService:
                             and self.config.presentation_behavior.ignore_announcements_focused):
                         # Reading the clicker must not change ProPresenter's focus.
                         payload = self._blank_presentation("focused_is_announcements")
+            payload = self._arranged_presentation(payload)
             after = await self.slide_index()
             if before.get("presentation_index") != after.get("presentation_index"):
                 continue

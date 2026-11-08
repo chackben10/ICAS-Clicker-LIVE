@@ -153,14 +153,23 @@ def test_each_web_button_dispatches_without_javascript_errors(page, safe_web_bas
     )
     assert test_ids
     for test_id in test_ids:
+        # Finish tearing down the previous document before observing the next
+        # one. WebKit otherwise reports its cancelled fetches on the new page,
+        # and accumulated listeners attribute the same error to every button.
+        page.goto("about:blank", wait_until="networkidle")
         errors: list[str] = []
-        page.goto(f"{safe_web_base_url}/{page_path}", wait_until="domcontentloaded")
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        control = page.locator(f'[data-testid="{test_id}"]')
-        if control.count():
-            control.first.dispatch_event("click")
-        page.wait_for_timeout(20)
-        assert not errors, f"{page_path} {test_id}: {errors}"
+        def on_page_error(error):
+            errors.append(str(error))
+        page.on("pageerror", on_page_error)
+        try:
+            page.goto(f"{safe_web_base_url}/{page_path}", wait_until="networkidle")
+            control = page.locator(f'[data-testid="{test_id}"]')
+            if control.count():
+                control.first.dispatch_event("click")
+            page.wait_for_timeout(20)
+            assert not errors, f"{page_path} {test_id}: {errors}"
+        finally:
+            page.remove_listener("pageerror", on_page_error)
 
 
 @pytest.mark.browser

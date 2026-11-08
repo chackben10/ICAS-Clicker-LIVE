@@ -148,3 +148,39 @@ def test_concurrent_thumbnail_users_share_one_decoded_image(page, safe_web_base_
         await image.decode();
         return results.every(result => result.url === results[0].url) && image.naturalWidth === 220;
     }""")
+
+
+@pytest.mark.browser
+def test_arrangement_switch_refreshes_images_for_the_same_song(page, safe_web_base_url):
+    state = payload()
+    state['presentation']['arrangement_version'] = 'master'
+    requests = []
+    def thumbnail(route):
+        requests.append(route.request.url)
+        route.fulfill(body=image_bytes(), content_type='image/png')
+    page.route('**/active-presentation', lambda route: route.fulfill(json=state))
+    page.route('**/thumbnail?*', thumbnail)
+    page.goto(safe_web_base_url+'/index.html')
+    page.wait_for_function("document.querySelector('.slide-thumb')?.naturalWidth === 220")
+    count = len(requests)
+    state['presentation']['arrangement_version'] = 'kids'
+    page.evaluate('fetchStatus()')
+    page.wait_for_function("document.querySelector('.slide-thumb')?.naturalWidth === 220")
+    assert len(requests) > count
+
+
+@pytest.mark.browser
+def test_arranged_song_keeps_repeated_cues_and_uses_arrangement_index(page, safe_web_base_url):
+    from production_hub.integrations.propresenter.service import ProPresenterService
+    from production_hub.core.config.models import ProPresenterConfig
+    from testing.tests.unit.test_presentation_arrangements import song
+    state = ProPresenterService(ProPresenterConfig())._arranged_presentation(song())
+    state['slide_index'] = {'presentation_index': {'presentation_id': {'uuid': 'song'}, 'index': 11}}
+    page.route('**/active-presentation', lambda route: route.fulfill(json=state))
+    page.route('**/thumbnail?*', lambda route: route.fulfill(body=image_bytes(), content_type='image/png'))
+    with page.expect_request('**/thumbnail?uuid=song&index=12'):
+        page.goto(safe_web_base_url+'/index.html')
+    expect(page.locator('.slide-item')).to_have_count(12)  # disabled blank retained in indexing
+    expect(page.locator('#statusText')).to_have_text('Slide 12 of 13')
+    with page.expect_request('**/focus?index=12'):
+        page.get_by_test_id('slide-item-12').click()
