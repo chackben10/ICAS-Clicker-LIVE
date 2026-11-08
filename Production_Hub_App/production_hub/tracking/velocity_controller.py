@@ -78,6 +78,7 @@ _HEAD_CUT_SECONDS = 2.0
 # Zoom-in feed-forward to tilt measures the zoom over this window.
 _ZOOM_FEED_WINDOW = 0.4
 _ZOOM_FEED_SHARE = 0.5
+_GROUP_ZOOM_FEED_SHARE = 1.0
 _HEADROOM_TRIGGER = 0.04
 _HEADROOM_TARGET = 0.07
 _CALM_TIME_CONSTANT = 0.30
@@ -258,6 +259,7 @@ class SmoothPtzVelocityController:
         self._zoomed_at = -1e9
         self._zoom_in_resting = False
         self._edge_speed = (0.0, 0.0)
+        self._edges_on_torsos = False
         # Consecutive same-direction motion readings per axis.
         self._streak_x = 0
         self._streak_y = 0
@@ -800,6 +802,15 @@ class SmoothPtzVelocityController:
                 raw_left, raw_right = live_torso[0] - _TORSO_EDGE, live_torso[1] + _TORSO_EDGE
             edge_blend = 1.0 - math.exp(-elapsed / _EDGE_TIME_CONSTANT)
             edge_escape = False
+            # Torso edges and box edges are different lines; a switch between
+            # them is not motion. One analysis without pose put a gesturing
+            # arm's box edge 0.08 outside the torso edge, read as someone
+            # heading out, and widened a still pair 3430 -> 2990 (the user on
+            # virtual 11-01 R, 303 s: "why does it zoom out here").
+            on_torsos = live_torso is not None
+            if on_torsos != self._edges_on_torsos:
+                self._last_live_edges = None
+            self._edges_on_torsos = on_torsos
             if self._last_live_edges is None:
                 self._last_live_edges = (raw_left, raw_right)
                 self._edge_speed = (0.0, 0.0)
@@ -958,12 +969,17 @@ class SmoothPtzVelocityController:
                 # that moves the head toward the centre, which never cuts
                 # it, and tilting for it in a packed group put the camera
                 # on a neighbour (Sunday A, seed 5).
-                # Half of it: the whole drift tilted a speaker in a packed
-                # group onto a neighbour in 5 of 10 Sunday A excerpts (2 of
-                # 10 before, and at half).
+                # One person gets half of it: the whole drift tilted a
+                # speaker in a packed group onto a neighbour in 5 of 10
+                # Sunday A excerpts (2 of 10 before, and at half). A group
+                # gets all of it: at half the tallest head still sat at the
+                # top edge through a zoom-in (the user on virtual 11-01 R,
+                # 146 s: "make sure during zoom, more accurate pan and tilt
+                # is used").
                 grow = self._magnification(now - _ZOOM_FEED_WINDOW, now, actual)
                 rate = max(0.0, math.log(max(1e-6, grow)) / _ZOOM_FEED_WINDOW)
-                target_y += min(0.0, live_bounds.y + moved_y - 0.5) * rate * _ZOOM_FEED_SHARE
+                share = _GROUP_ZOOM_FEED_SHARE if group_tracking else _ZOOM_FEED_SHARE
+                target_y += min(0.0, live_bounds.y + moved_y - 0.5) * rate * share
             # Headroom is not a centring preference: a head at the top edge
             # (someone standing back up, a tall subject) is cut off however
             # small the centre error, so it bypasses the band -- and acts on

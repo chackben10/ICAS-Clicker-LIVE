@@ -101,7 +101,7 @@ class _ReferenceCandidate:
     # standing speaker steadier across zoom (1.75-1.86x spread) than the
     # speed model's (2.1-2.4x), whose zoom curve is off at 2600-3600; with
     # it, a zoom-out read the speaker as 1.7x taller and handed the lock to a
-    # bystander (Sunday replay A).
+    # bystander (Sunday replay A). 0 is unknown: the feet were a guess.
     angular_height: float = 0.0
     # The detector's full box (limbs included) when ``reference_bounds`` is
     # a narrower body box: people crossing touch here first, so crossings
@@ -1140,7 +1140,7 @@ class SubjectTargetLock:
                 frame_height = speed_model.frame_units("tilt", current_pose.zoom)
             candidates.append(_ReferenceCandidate(
                 subject, bounds,
-                angular_height=subject.bounds.height * frame_height,
+                angular_height=0.0 if _feet_from_a_guess(subject) else subject.bounds.height * frame_height,
                 reference_extent=extent,
             ))
         return candidates
@@ -1325,6 +1325,23 @@ def _id_still_this_person(
         # pulpit at 0.2/s lost her own ID that way (virtual 10-25 R).
         dx = math.copysign(max(0.0, abs(dx) - abs(locked.velocity_x) * _ID_JUMP_ALONG), dx)
     return math.hypot(dx, dy) <= _ID_JUMP_BASE + _ID_JUMP_SPEED * unseen
+
+
+def _feet_from_a_guess(subject: TrackedSubject) -> bool:
+    """A body box whose feet come from hips the pose did not see.
+
+    Hidden hips are filled in from an offset learned in image units, so at
+    another zoom they land far off: behind a lectern at 1365 the shawl's
+    hips, learned at 2500, put her feet at twice her height, and when she
+    stepped out the real box read as half of her -- someone else -- and her
+    lock never took her back (virtual 11-01 R, 186 s). Such a height says
+    nothing about the person.
+    """
+
+    body = subject.body
+    if body is None or body.hip_y is None or "hip_y" not in body.estimated:
+        return False
+    return body.ankle_y is None or "ankle_y" in body.estimated
 
 
 def _height_consistent(

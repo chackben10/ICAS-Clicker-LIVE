@@ -1016,6 +1016,103 @@ New test file: `test_dev_crowd_and_zoom_notes.py`; each test fails with its
 change switched off. `test_dev_corrected_scenes.py`'s legs test now uses a
 box reaching the feet for "visible", plus the box-at-the-hips case.
 
+## 2026-11-07: the pair's zoom and tilt (the user's notes on 70d6a41)
+
+Notes, virtual R seed 0:
+- 146 s: "one of the speakers is cut off too much, I want retain the zoom
+  but make sure during zoom, more accurate pan and tilt is used".
+- 189 s: "you should start zooming in here because they are close together".
+- 303 s: "why does it zoom out here".
+
+Crowd duo seed 0: "don't like this zoom out" at 12, 27 and 40 s, then the
+wrong person from 58 s. Crowd single seed 1: "lost subject here" at 79 s.
+
+What each note was, and the change:
+- **189 s: a group member disowned for a guessed height.**
+  - Behind a lectern the shawl's hips were hidden. The associator filled
+    them in from an offset learned in image units at zoom ~2500. At 1365
+    that put her feet at twice her height (body box 0.28 tall, really
+    0.14).
+  - When she stepped out and her hips showed, her own ID's box read as
+    half of her. `_id_still_this_person` dropped the ID, and her lock never
+    took her back.
+  - Her lock later borrowed her partner's ID through the group-trade rule,
+    so both locks sat on one person. The pair read as partial, which holds
+    the zoom, for 10 s.
+  - Now a candidate whose feet come from guessed hips (and no seen ankles)
+    has unknown height (`_feet_from_a_guess`, angular height 0). It neither
+    teaches nor fails the height checks.
+  - R seed 0 now zooms in from 186 s instead of 199 s.
+- **303 s, and the duo at 12/27/40 s: an escape from switching edge
+  basis.**
+  - The escape rule watches torso edges. For one analysis there was no
+    pose, so the edges jumped to the box edge, arms included, 0.08 further
+    out. After a 0.25 s analysis gap that read as someone heading out, and
+    a still pair widened 3430 → 2990.
+  - Now, when the edges switch between torsos and boxes, the edge
+    smoothing re-baselines instead of measuring a speed across the switch.
+  - Both of the duo's zoom-outs before the split are gone; it holds 3260
+    from 8 to 46 s.
+- **146 s: the tilt trailing a group zoom-in.**
+  - With half the zoom-in drift fed forward, the tallest head sat at the
+    top edge for 1-3 s of every seed's zoom-in.
+  - A group now takes the whole drift (`_GROUP_ZOOM_FEED_SHARE` 1.0); one
+    person stays at half (the Sunday A finding above).
+  - Head at the top edge, 140-152 s, mean of 6 seeds: 1.6 s → 0.7 s. R
+    seed 2's stall at 2196 is gone (3159 at 146 s).
+
+Results against 70d6a41 (virtual 6 seeds, Sunday 6 seeds):
+
+| | 70d6a41 | now |
+|---|---|---|
+| R in shot / well framed | 99.4% / 81.8% | 99.8% / 83.1% |
+| R zoom pumps / longest loss | 4.0 min⁻¹ / 1.8 s | 2.4 min⁻¹ / 0.4 s |
+| R head at the top edge (whole run) | 5.1 s | 3.7 s |
+| crowd single in shot / on the speaker | 82.4% / 67.7% | 85.2% / 70.6% |
+| crowd single on someone else | 50 s | 45 s |
+| crowd duo well framed / zoom pumps | 39.8% / 3.2 min⁻¹ | 55.2% / 2.2 min⁻¹ |
+| crowd duo on A and B / on someone else | 48.4% / 77 s | 45.6% / 93 s |
+| P, Q | | unchanged |
+| Sunday singles framed | 86.2% | 86.2% |
+| Sunday groups framed | 53.5% | 52.7% |
+
+"On the speaker" here is a stricter identity measure than the previous
+section's: the controller's live box contains every target's head and
+torso. So 70d6a41 reads differently than in that table.
+
+The Sunday group figure is the full feed-forward: at half it is 53.5%, at
+0.75 it is 52.5%. Groups' head cut went 1% → 0%. Crowd single seed 1's note
+at 79 s is fixed (on someone else 74 s → 25 s). Seeds 0 and 3 still lose
+the speaker at 78 s.
+
+Tried and dropped (measured):
+- Height weight 0.75 around crossings: crowd single on the speaker 82%, but
+  Sunday A 100% → 61%. At 0.5, A 75%.
+- The speaker in A is penalised for 6% under their learned height, while
+  the neighbour's box is cut by the frame edge and escapes the penalty. So
+  I tried:
+  - an 8% dead zone, which loses most of the crowd gain;
+  - a penalty relative to the best complete box, which fixes A but costs D
+    88 → 70% at weight 1.0, and at 0.5 gains little (M −3).
+- Scaling the hip estimate by head-to-shoulder: at telephoto that unit is
+  0.03-0.06 and noisy, so the guessed hips jumped 0.36-0.84 of the frame.
+- Refusing a group ID trade while its owner is seen and refused elsewhere:
+  R lost the pair for minutes after 220 s.
+
+Still open:
+- Crowd duo:
+  - B stops in front of the musician and B's detector ID moves to the
+    musician behind (48 s).
+  - A's ID passes to someone crossing in front (56 s); A's lock is retired
+    at 75 s.
+- Crowd single seeds 0/3, 78 s: the speaker sets off left past the musician
+  just as the crossing starts. The crossing prediction uses the speed at
+  that moment (−0.035/s against his −0.07/s), so the still musician sits on
+  the prediction. Height separates them (20% shorter), but at weight 0.25
+  it doesn't outvote the distance.
+
+New test file: `test_dev_pair_zoom_notes.py`; each test fails on 70d6a41.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.
