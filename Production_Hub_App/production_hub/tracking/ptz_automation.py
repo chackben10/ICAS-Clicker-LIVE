@@ -1033,7 +1033,7 @@ class PtzAutomationService:
             self._target_key = decision.target_ids
         self._last_target_bounds = decision.target_bounds
         if now - self._target_since < config.automation.target_dwell_seconds:
-            self._stop_continuous_motion()
+            self._stop_continuous_motion(now)
             with self._lock:
                 self._snapshot.state = AutomationState.ARMED_WAITING
                 self._snapshot.message = "Waiting for the target selection to stabilize"
@@ -1307,7 +1307,7 @@ class PtzAutomationService:
     def _handle_target_loss(self, now: float, reason: str) -> None:
         elapsed = now - self._last_target_seen
         limits = self.config.automation
-        self._stop_continuous_motion()
+        self._stop_continuous_motion(now)
         # A locked subject remains the operator's target through a detector
         # dropout. Never disarm and never adopt a different person simply
         # because the subject crossed the PTZ edge or left the stage polygon.
@@ -1539,10 +1539,13 @@ class PtzAutomationService:
             # Wake the decision loop so it adopts the new rate immediately.
             self._wake.set()
 
-    def _stop_continuous_motion(self) -> None:
+    def _stop_continuous_motion(self, now: float | None = None) -> None:
         # Holding still while armed means waiting to (re)acquire someone:
-        # keep looking at the fast rate.
-        self._update_analysis_rate(time.monotonic(), True)
+        # keep looking at the fast rate. On the cycle's own clock: stamped
+        # with the wall clock, a simulated run (whose clock runs ahead) lost
+        # the hold by however far it had pulled ahead, so virtual results
+        # depended on how busy the machine was.
+        self._update_analysis_rate(time.monotonic() if now is None else now, True)
         with self._lock:
             previous = self._last_velocity_command
             self._velocity.halt()

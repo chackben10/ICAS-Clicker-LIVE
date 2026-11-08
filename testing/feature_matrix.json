@@ -212,6 +212,7 @@
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_zoom_tightens_only_as_far_as_the_tallest_recent_box_allows",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_lost_person_widens_at_once_but_only_so_far",
         "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_pair_is_placed_by_its_heads_not_centred",
+        "testing/tests/unit/test_dev_pursuit_and_variable_rate.py::test_a_loss_holds_the_fast_rate_on_the_cycles_clock",
         "testing/tests/unit/test_body_anchors.py::test_anchors_use_whatever_head_and_torso_joints_were_found",
         "testing/tests/unit/test_body_anchors.py::test_merged_box_keeps_the_pose_anchors",
         "testing/tests/unit/test_body_anchors.py::test_hidden_hips_are_estimated_so_the_torso_centre_does_not_jump",

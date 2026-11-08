@@ -1153,25 +1153,31 @@ What each note was, and the change:
     binding is cleared. It brings the witness back, but measured mixed
     (crowd duo well framed 58.3% → 53.7%, crowd single worse). Left out.
 
-Measurement note: the virtual stage reads tracking settings from the live
-profile (`~/Library/Application Support/Production Hub/config/
-default_profile.json`), which changed at 20:47 on 11-07 between runs.
-Compare variants only against a baseline run on the same profile (the
-scratch tools froze a copy for this).
+Measurement note: virtual results depended on machine load.
+`_stop_continuous_motion` stamped the fast-analysis hold with
+`time.monotonic()` while the cycle runs on its own clock; the fast mode's
+clock runs ahead of the wall clock, so the hold was lost by however far a
+run had pulled ahead. The same code gave crowd single seed 0 in shot 86% at
+21:15 and 78% at 22:12. The in-cycle stops now take the cycle's `now` (no
+change live, where the two clocks agree). P's baseline moved most (in shot
+93.3% → 97.3%); compare only runs made after this fix.
 
-Results against d016cf9 on the same profile (virtual 6 seeds, Sunday 6 seeds):
+Results against d016cf9, both with the clock fix (virtual 6 seeds, Sunday 6
+seeds):
 
 | | d016cf9 | now |
 |---|---|---|
-| crowd single in shot / well framed | 82.5% / 77.2% | 87.1% / 82.6% |
-| crowd single head at top edge / longest loss | 4.4 s / 6.5 s | 1.1 s / 4.3 s |
-| crowd single on the speaker / on someone else | 72.8% / 41 s | 73.4% / 42 s |
-| crowd duo in shot / well framed | 66.6% / 58.3% | 70.9% / 59.6% |
-| P in shot / well framed / longest loss | 93.3% / 89.2% / 9.6 s | 97.3% / 93.2% / 3.6 s |
+| crowd single in shot / well framed | 82.6% / 76.4% | 88.2% / 80.0% |
+| crowd single head at top edge / longest loss | 4.4 s / 6.8 s | 0.9 s / 5.6 s |
+| crowd single on the speaker / on someone else | 76.1% / 35 s | 76.4% / 35 s |
+| crowd duo in shot / well framed | 66.0% / 57.8% | 70.4% / 59.0% |
+| crowd duo head at top edge | 2.7 s | 1.3 s |
+| P in shot / well framed | 97.3% / 91.3% | 97.2% / 91.1% |
 | R well framed / head at top edge | 82.9% / 0.5 s | 82.5% / 0.2 s |
-| R tilt reversals | 7.3 min⁻¹ | 8.2 min⁻¹ |
-| Q | | unchanged |
+| tilt reversals P / R / Q | 6.2 / 7.3 / 12.4 min⁻¹ | 7.2 / 8.2 / 13.3 min⁻¹ |
 | Sunday singles / groups framed | 85.2% / 54.1% | 85.6% / 54.1% |
+
+The extra tilt reversals are the cost of the harder push on a cut head.
 
 Still open:
 - The 78 s musician crossing in crowd single fails in 1-2 seeds of 6 and

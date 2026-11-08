@@ -152,6 +152,19 @@ def test_variable_rate_is_fast_while_moving_and_returns_to_config_when_calm():
     assert requested[-1] == (VideoSourceKey.PTZ, None)
 
 
+def test_a_loss_holds_the_fast_rate_on_the_cycles_clock():
+    # Stamped with the wall clock, a simulated cycle (its clock far ahead)
+    # lost the hold at once: virtual runs depended on machine load.
+    service = _service()
+    requested = []
+    service.video.tracking.set_analysis_rate = lambda source, fps: requested.append(fps)
+    service._armed = True
+    service._last_target_seen = 1e12
+    service._handle_target_loss(1e12 + 0.5, "test")
+    service._update_analysis_rate(1e12 + 1.0, False)
+    assert requested[-1] == 12.0
+
+
 def test_release_path_never_requests_a_rate_change():
     service = _service()
     service.tracking_refinements_enabled = False
