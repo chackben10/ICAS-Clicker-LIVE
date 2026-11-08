@@ -81,6 +81,10 @@ _ZOOM_FEED_SHARE = 0.5
 _GROUP_ZOOM_FEED_SHARE = 1.0
 _HEADROOM_TRIGGER = 0.04
 _HEADROOM_TARGET = 0.07
+# A head cut off at the top is taken to be this far above the frame.
+_TOP_CUT_HEAD = 0.20
+# Through a crossing hold the tilt keeps the speaker's own climb this long.
+_HOLD_CLIMB_SECONDS = 0.6
 _CALM_TIME_CONSTANT = 0.30
 _CALM_START_X = 0.08
 _CALM_STOP = 0.03
@@ -382,10 +386,23 @@ class SmoothPtzVelocityController:
             # Someone is crossing the speaker and identity is withheld until
             # they separate: hold the shot. Widening and re-aiming on the
             # wide camera there swung the picture away and back.
-            self._pan_delta = self._tilt_delta = self._zoom_delta = 0.0
-            self._aim_x = self._aim_y = 0.0
+            # The pan holds; a climb does not. Stopped on every withheld
+            # analysis (two in three while an usher passed), the tilt never
+            # caught a speaker going up the stage steps and the head left
+            # the top (the user on virtual 10_crowd_single, 118 s: "the
+            # speaker is being cutoff"). People crossing in front move
+            # sideways, so the vertical speed is the speaker's own; carrying
+            # the pan on too handed the shot to a crosser (78 s).
+            self._pan_delta = self._zoom_delta = 0.0
+            self._aim_x = 0.0
+            self._aim_y = (
+                _ramp(self._aim_y, self._trusted_vy(), elapsed)
+                if now - self._present_at <= _HOLD_CLIMB_SECONDS else 0.0
+            )
+            gain_tilt = self._rate_gain[1]
+            self._tilt_delta = speed_model.offset_for_picture_speed("tilt", -self._aim_y / gain_tilt, actual.zoom)
             self.motion_active = True
-            return PtzVelocityCommand()
+            return PtzVelocityCommand(tilt=_aw_speed(self._tilt_delta))
         if responsive_tracking:
             return self._pursue(
                 actual=actual,
@@ -836,10 +853,7 @@ class SmoothPtzVelocityController:
             # One reading cannot tell a re-frame from the start of a walk;
             # match the subject's speed once two agree.
             trusted_vx = self._world_vx * min(1.0, abs(self._streak_x) / 2.0)
-            # Vertically, people stand, sit, or step down (its own rule
-            # above); box jitter is what moves the most. A vertical move
-            # counts only after four consistent readings.
-            trusted_vy = self._world_vy * min(1.0, max(0.0, abs(self._streak_y) - 2.0) / 2.0)
+            trusted_vy = self._trusted_vy()
             # A sprint is an escape however central they still are: there is
             # no time to wait for the edge.
             sprinting = not group_tracking and abs(trusted_vx) * pan_span > _SPRINT_PAN_RATE
@@ -985,6 +999,14 @@ class SmoothPtzVelocityController:
             # small the centre error, so it bypasses the band -- and acts on
             # where a rising head will be by the time the camera responds.
             head_top = live_bounds.y + moved_y + min(0.0, self._world_vy - self._aim_y) * _COMMAND_DELAY
+            if abs(live_bounds.y) <= _IMAGE_EDGE and live_bounds.y + live_bounds.height < 1.0 - _IMAGE_EDGE:
+                # Cut off at the top, the head is above the frame by an
+                # unknown amount, not at its edge: read as at the edge, the
+                # push back was a third of the climb it chased (the user on
+                # virtual 10_crowd_single, 118 s: "the speaker is being
+                # cutoff"). As with a torso at a side edge, take it as well
+                # out, less the ground the camera has covered since.
+                head_top = min(head_top, -_TOP_CUT_HEAD + max(0.0, moved_y))
             if head_top < _HEADROOM_TRIGGER:
                 target_y = min(
                     target_y,
@@ -1338,6 +1360,12 @@ class SmoothPtzVelocityController:
             tilt=_aw_speed(self._tilt_delta),
             zoom=_aw_speed(self._zoom_delta),
         )
+
+    def _trusted_vy(self) -> float:
+        # Vertically, people stand, sit, or step down (its own rule in
+        # `_pursue`); box jitter is what moves the most. A vertical move
+        # counts only after four consistent readings.
+        return self._world_vy * min(1.0, max(0.0, abs(self._streak_y) - 2.0) / 2.0)
 
     def _coast_speed(self, now: float, pan_span: float) -> float | None:
         """Picture speed (+x right) to keep after a sprinter just lost."""

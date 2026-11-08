@@ -1113,6 +1113,73 @@ Still open:
 
 New test file: `test_dev_pair_zoom_notes.py`; each test fails on 70d6a41.
 
+## 2026-11-07 (later): a climb through a crossing (the user's notes on d016cf9)
+
+Notes, virtual 10_crowd_single seed 1:
+- 118.6 s: "the speaker is being cutoff".
+- 150.0 s: "started following the wrong person".
+
+What each note was, and the change:
+- **118 s: the tilt stopped through a crossing while the speaker climbed.**
+  - The speaker went up the stage steps while an usher passed in front.
+    The lock withheld identity on two analyses in three, and the crossing
+    hold (`hold_still`) set the tilt to zero on each of them. The tilt went
+    stop-go and the head left the top of the frame for 1.5-2 s.
+  - The hold now keeps the speaker's own vertical speed (`_trusted_vy`) for
+    up to `_HOLD_CLIMB_SECONDS` (0.6 s) after the last live analysis. The
+    pan still holds: carrying the pan on as well handed the 78 s crossing
+    to the musician in two seeds. People crossing in front move sideways,
+    so the vertical speed is the speaker's alone.
+  - A box pinned at the top edge (|y| ≤ `_IMAGE_EDGE`) also no longer reads
+    as a head at the edge. The headroom rule takes the head as
+    `_TOP_CUT_HEAD` (0.20) above the frame, less the camera's progress
+    since the frame. A box that reaches above the frame (y < -edge) carries
+    its own estimate and is used as is (the still-subject test, head at
+    -0.05, needs that).
+- **150 s: not fixed. Both cameras swap the speaker and a crosser.**
+  - At 146 s the speaker and the person 0.4 m beside them set off in
+    opposite directions from standing and pass each other in ~0.2 s.
+    Neither had a measured speed before the overlap.
+  - The PTZ associator and the Audience associator both keep the IDs by
+    position, so both swap at 146.75 s; no witness can catch it. Clothing
+    is the only cue left; see "appearance" below.
+- **Found on the way, not changed: a drifted Audience offset.**
+  - At 127 s the Audience binding passed to someone beside the speaker. The
+    offset learning (alpha 0.18, trusted offset updated every frame)
+    followed them, and the binding dropped at 135 s with a trusted offset
+    of -0.12. After that the real speaker's Audience detection (offset ~0)
+    failed `_offset_consistent` for the rest of the run.
+  - Tried: restore the offset proven at the binding's verification when a
+    binding is cleared. It brings the witness back, but measured mixed
+    (crowd duo well framed 58.3% → 53.7%, crowd single worse). Left out.
+
+Measurement note: the virtual stage reads tracking settings from the live
+profile (`~/Library/Application Support/Production Hub/config/
+default_profile.json`), which changed at 20:47 on 11-07 between runs.
+Compare variants only against a baseline run on the same profile (the
+scratch tools froze a copy for this).
+
+Results against d016cf9 on the same profile (virtual 6 seeds, Sunday 6 seeds):
+
+| | d016cf9 | now |
+|---|---|---|
+| crowd single in shot / well framed | 82.5% / 77.2% | 87.1% / 82.6% |
+| crowd single head at top edge / longest loss | 4.4 s / 6.5 s | 1.1 s / 4.3 s |
+| crowd single on the speaker / on someone else | 72.8% / 41 s | 73.4% / 42 s |
+| crowd duo in shot / well framed | 66.6% / 58.3% | 70.9% / 59.6% |
+| P in shot / well framed / longest loss | 93.3% / 89.2% / 9.6 s | 97.3% / 93.2% / 3.6 s |
+| R well framed / head at top edge | 82.9% / 0.5 s | 82.5% / 0.2 s |
+| R tilt reversals | 7.3 min⁻¹ | 8.2 min⁻¹ |
+| Q | | unchanged |
+| Sunday singles / groups framed | 85.2% / 54.1% | 85.6% / 54.1% |
+
+Still open:
+- The 78 s musician crossing in crowd single fails in 1-2 seeds of 6 and
+  flips with tiny timing changes.
+- Appearance: two people who overlap and part with no prior motion cannot
+  be told apart by position, size or speed. A clothing cue would cost
+  per-frame work on the ProPresenter Mac and has not been tried.
+
 ## Debugging tools (`testing/tools/ptz_debug/`)
 
 - `ptz_telemetry_logger.py OUT.jsonl`: 10 Hz poll of the Dev API.
