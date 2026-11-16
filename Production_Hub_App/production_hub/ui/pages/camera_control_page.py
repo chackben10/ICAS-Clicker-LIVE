@@ -127,6 +127,12 @@ def _click_viewport_pixels(width: int, height: int) -> tuple[int, int, int, int]
     return left, top, right, bottom
 
 
+def running_from_source() -> bool:
+    """Production Hub Dev runs the source tree; the release is a frozen bundle."""
+
+    return not getattr(sys, "frozen", False)
+
+
 def crop_click_to_frame_image(image: QImage) -> QImage:
     if image.isNull():
         return QImage(image)
@@ -1080,6 +1086,7 @@ class CameraControlPage(QWidget):
         if self.context.video.qt_initialized:
             return
         self.context.video.initialize_qt()
+        self._refresh_recording_controls()
         if hasattr(self, "source_type_boxes"):
             self.refresh_source_options(discover_ndi=False)
             # macOS may not publish the local-device list until its camera
@@ -1089,6 +1096,21 @@ class CameraControlPage(QWidget):
                 1_000,
                 lambda: self.refresh_source_options(discover_ndi=False),
             )
+
+    def _refresh_recording_controls(self) -> None:
+        """Match the recording controls to the recorder's current state.
+
+        Video services start lazily, so the diagnostics group is built before
+        the recorder exists. Re-evaluate once initialization finishes;
+        otherwise the buttons stay disabled for the rest of the session.
+        """
+        if not hasattr(self, "record_button"):
+            return
+        available = self.context.video.recording_available
+        pending = not self.context.video.qt_initialized
+        self.record_button.setEnabled(available)
+        self.replay_button.setEnabled(available)
+        self.recording_unavailable_label.setVisible(not available and not pending)
 
     def hideEvent(self, event) -> None:
         if hasattr(self, "refresh_timer"):
@@ -1135,6 +1157,10 @@ class CameraControlPage(QWidget):
         self._advanced_diagnostics_group = self.diagnostics_group()
         layout.addWidget(self.simple_camera_calibration_group())
         layout.addWidget(self.ptz_automation_group())
+        if running_from_source():
+            # Production Hub Dev is where tracking is debugged; give it the
+            # diagnostic recorder the release hides from volunteers.
+            layout.addWidget(self._advanced_diagnostics_group)
         layout.addWidget(self.click_to_frame_group())
 
         layout.addWidget(
@@ -3349,11 +3375,10 @@ class CameraControlPage(QWidget):
 
         controls = QHBoxLayout()
         self.record_button = QPushButton("Start Diagnostic Recording")
-        self.record_button.setEnabled(self.context.video.recording_available)
         self.record_button.clicked.connect(self.toggle_recording)
-        replay_button = QPushButton("Replay Recording…")
-        replay_button.setEnabled(self.context.video.recording_available)
-        replay_button.clicked.connect(self.choose_replay)
+        self.replay_button = QPushButton("Replay Recording…")
+        self.replay_button.clicked.connect(self.choose_replay)
+        replay_button = self.replay_button
         stop_replay_button = QPushButton("Stop Replay")
         stop_replay_button.clicked.connect(self.context.video.stop_replay)
         reveal_button = QPushButton("Show Recordings")
@@ -3365,10 +3390,12 @@ class CameraControlPage(QWidget):
         controls.addWidget(reveal_button)
         layout.addLayout(controls)
 
-        if not self.context.video.recording_available:
-            missing = QLabel("Recording/replay is unavailable because Qt Multimedia could not initialize.")
-            missing.setWordWrap(True)
-            layout.addWidget(missing)
+        self.recording_unavailable_label = QLabel(
+            "Recording/replay is unavailable because Qt Multimedia could not initialize."
+        )
+        self.recording_unavailable_label.setWordWrap(True)
+        layout.addWidget(self.recording_unavailable_label)
+        self._refresh_recording_controls()
 
         self.replay_preview = VideoPreview("No diagnostic replay loaded")
         layout.addWidget(self.replay_preview)
