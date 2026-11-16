@@ -1,0 +1,65 @@
+{
+  "UUID": "org.icas.productionhub",
+  "Name": "Production Hub",
+  "Description": "Local service cues, pads, presentation settings and PTZ subject tracking.",
+  "Author": "ICAS",
+  "Version": "1.0.0.0",
+  "SDKVersion": 2,
+  "CodePath": "plugin.mjs",
+  "Nodejs": {
+    "Version": "24"
+  },
+  "Software": {
+    "MinimumVersion": "7.1"
+  },
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "13"
+    },
+    {
+      "Platform": "windows",
+      "MinimumVersion": "11"
+    }
+  ],
+  "Icon": "icon",
+  "Category": "Production Hub",
+  "CategoryIcon": "icon",
+  "Actions": [
+    {
+      "UUID": "org.icas.productionhub.slot",
+      "Name": "Hub Key / Dial",
+      "Icon": "icon",
+      "Tooltip": "Use the bundled + XL profile. Customize keys in Production Hub \u2192 Stream Deck.",
+      "Controllers": [
+        "Keypad",
+        "Encoder"
+      ],
+      "PropertyInspectorPath": "inspector.html",
+      "States": [
+        {
+          "Image": "icon",
+          "TitleAlignment": "middle",
+          "FontSize": 12
+        }
+      ],
+      "Encoder": {
+        "layout": "strip.json",
+        "TriggerDescription": {
+          "Rotate": "Browse or adjust",
+          "Push": "Save selection or open",
+          "Touch": "Open picker"
+        }
+      }
+    }
+  ],
+  "Profiles": [
+    {
+      "Name": "profiles/production-hub",
+      "DeviceType": 13,
+      "Readonly": true,
+      "AutoInstall": true,
+      "DontAutoSwitchWhenInstalled": false
+    }
+  ]
+}

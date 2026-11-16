@@ -67,6 +67,7 @@ def test_every_desktop_page_is_constructed_and_navigable(qtbot) -> None:
                 "Automations",
                 "Integrations",
                 "MIDI",
+                "Stream Deck",
                 "Camera Control",
                 "Scoreboard",
                 "Remote Pages",

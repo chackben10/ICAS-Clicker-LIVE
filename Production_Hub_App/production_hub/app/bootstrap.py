@@ -46,6 +46,8 @@ from production_hub.state.state_repository import RuntimeStateRepository
 from production_hub.state.undo_manager import UndoManager
 from production_hub.video.service import VideoService
 from production_hub.tracking.ptz_automation import PtzAutomationService
+from production_hub.integrations.stream_deck import StreamDeckService
+from production_hub.integrations.visca.tracking_toggle import ViscaAutofocusTrackingToggle
 
 
 @dataclass
@@ -72,6 +74,8 @@ class ApplicationContext:
     ptz_automation: PtzAutomationService
     press_to_cue: PressToCueRecorder
     propresenter_resources: ProPresenterResourceSampler
+    stream_deck: StreamDeckService
+    subject_tracking_control: ViscaAutofocusTrackingToggle | None = None
 
 
 def _workspace_root() -> Path:
@@ -183,7 +187,10 @@ def build_context(data_dir: Path | None = None) -> ApplicationContext:
         ptz_automation=ptz_automation,
         press_to_cue=press_to_cue,
         propresenter_resources=propresenter_resources,
+        stream_deck=StreamDeckService(paths),
     )
+    context.subject_tracking_control = ViscaAutofocusTrackingToggle(context)
+    video.add_shutdown_callback(context.subject_tracking_control.shutdown)
 
     register_action_handlers(context, router)
     seed_initial_health(context)

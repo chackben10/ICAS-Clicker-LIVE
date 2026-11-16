@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Production Hub Connection Settings</title>
+<style>body{font:13px system-ui;color:#eee;background:#292929;padding:12px}label{display:block;margin:14px 0 5px}input{box-sizing:border-box;width:100%;padding:7px;color:#fff;background:#444;border:1px solid #777}button{margin-top:16px;padding:8px 14px}p{line-height:1.5}</style></head>
+<body><p>Edit the keys and dials in Production Hub → Stream Deck. These connection settings apply to the whole deck.</p>
+<label for="base">Local Hub address</label><input id="base" value="http://127.0.0.1:1337">
+<label for="token">Hub access token, if configured</label><input id="token" type="password" autocomplete="off">
+<button id="save">Save connection</button><p id="status" role="status"></p>
+<script>
+let socket, uuid;
+window.connectElgatoStreamDeckSocket = function(port, inspectorUUID, event) {
+    uuid = inspectorUUID;
+    socket = new WebSocket('ws://127.0.0.1:' + port);
+    socket.onopen = () => {
+        socket.send(JSON.stringify({event, uuid}));
+        socket.send(JSON.stringify({event: 'getGlobalSettings', context: uuid}));
+    };
+    socket.onmessage = event => {
+        const message = JSON.parse(event.data);
+        if (message.event === 'didReceiveGlobalSettings') {
+            document.getElementById('base').value = message.payload.settings.baseUrl || 'http://127.0.0.1:1337';
+            document.getElementById('token').value = message.payload.settings.token || '';
+        }
+    };
+};
+document.getElementById('save').onclick = () => {
+    const baseUrl = document.getElementById('base').value.trim();
+    const status = document.getElementById('status');
+    try {
+        const url = new URL(baseUrl);
+        if (url.protocol !== 'http:' || !['127.0.0.1','localhost','[::1]'].includes(url.hostname) || url.username || url.password) throw Error();
+        socket.send(JSON.stringify({event:'setGlobalSettings', context:uuid, payload:{baseUrl:url.origin,token:document.getElementById('token').value.trim()}}));
+        status.textContent = 'Saved. The deck will reconnect to Hub.';
+    } catch { status.textContent = 'Enter an HTTP address on this Mac, such as http://127.0.0.1:1337.'; }
+};
+</script></body></html>

@@ -35,6 +35,7 @@ def create_app(context):
         remote_pages,
         remote_state,
         scoreboard,
+        stream_deck,
     )
 
     app = FastAPI(title="Production Hub API", version="0.1.0")
@@ -238,6 +239,7 @@ def create_app(context):
         propresenter.router,
         presets.router,
         scoreboard.router,
+        stream_deck.router,
         obs.router,
         remote_state.router,
         remote_pages.router,

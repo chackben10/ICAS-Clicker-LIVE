@@ -264,7 +264,9 @@
     "api_routes": {
       "tests": [
         "testing/tests/contracts/test_api_routes.py::test_every_explicit_fastapi_route_has_a_contract_scenario",
-        "testing/tests/contracts/test_api_routes.py::test_auth_cors_logging_and_secret_redaction_contracts"
+        "testing/tests/contracts/test_api_routes.py::test_auth_cors_logging_and_secret_redaction_contracts",
+        "testing/tests/unit/test_stream_deck.py::test_stream_deck_state_and_atomic_configuration_contract",
+        "testing/tests/unit/test_stream_deck.py::test_tracking_desired_state_start_cancel_and_auth_contract"
       ],
       "features": [
         "GET /",
@@ -337,7 +339,11 @@
         "GET /timer/stop-reset",
         "POST /timer/stop-reset",
         "GET /{page_path}",
-        "POST /{page_path}"
+        "POST /{page_path}",
+        "GET /api/stream-deck/state",
+        "POST /api/stream-deck/config",
+        "GET /api/camera/subject-tracking",
+        "POST /api/camera/subject-tracking"
       ]
     },
     "web_controls": {
@@ -348,9 +354,34 @@
     },
     "desktop_controls": {
       "tests": [
-        "testing/tests/desktop/test_desktop_inventory.py::test_actionable_qt_controls_are_identifiable_and_connected"
+        "testing/tests/desktop/test_desktop_inventory.py::test_actionable_qt_controls_are_identifiable_and_connected",
+        "testing/tests/desktop/test_stream_deck_editor.py::test_editor_applies_swaps_and_persists_without_live_actions"
       ],
       "discovery": "QAbstractButton and QAction instances"
+    },
+    "stream_deck_controls": {
+      "tests": [
+        "testing/tests/unit/test_stream_deck.py::test_stream_deck_plugin_operator_workflows",
+        "testing/tests/unit/test_stream_deck.py::test_stream_deck_setup_export_contains_all_keys_dials_and_offline_assets",
+        "testing/tests/unit/test_stream_deck.py::test_shipped_plugin_handles_elgato_registration_key_and_strip_events",
+        "testing/tests/unit/test_stream_deck.py::test_tracking_request_can_be_cancelled_from_another_server_loop"
+      ],
+      "features": [
+        "home_presets",
+        "independent_logo_pickers",
+        "macro_picker",
+        "pads",
+        "toggle_auto_show",
+        "toggle_clicker",
+        "toggle_focus",
+        "toggle_ptz_tracking",
+        "dial_selection",
+        "focus_seconds",
+        "navigation",
+        "offline_reconnect",
+        "layout_editor",
+        "export_setup"
+      ]
     }
   }
 }

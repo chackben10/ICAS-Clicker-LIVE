@@ -20,9 +20,6 @@ from production_hub.core.endpoints.models import ActionDefinition, EndpointDefin
 from production_hub.core.health.status_models import IntegrationHealth, STATUS_CONNECTED, STATUS_OFFLINE, STATUS_RECONNECTING
 from production_hub.integrations.panasonic_awp.models import PanasonicCommand
 from production_hub.integrations.visca.udp_listener import ViscaUdpListener
-from production_hub.integrations.visca.tracking_toggle import (
-    ViscaAutofocusTrackingToggle,
-)
 
 
 @dataclass
@@ -168,7 +165,7 @@ async def start_visca_listener(context: ApplicationContext) -> ViscaUdpListener 
     if not context.config.integrations.visca.enabled:
         return None
 
-    tracking_toggle = ViscaAutofocusTrackingToggle(context)
+    tracking_toggle = context.subject_tracking_control
 
     async def handle(command: PanasonicCommand) -> None:
         if await tracking_toggle.consume(command):

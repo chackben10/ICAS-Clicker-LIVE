@@ -35,6 +35,7 @@ from production_hub.ui.pages import (
     remote_pages_page,
     scoreboard_page,
     settings_page,
+    stream_deck_page,
 )
 from production_hub.ui.pages.common import assign_test_identifiers
 
@@ -165,6 +166,7 @@ class MainWindow(QMainWindow):
             ("Automations", automations_page.build_page(context)),
             ("Integrations", integrations_page.build_page(context)),
             ("MIDI", midi_page.build_page(context)),
+            ("Stream Deck", stream_deck_page.build_page(context)),
             ("Camera Control", self.camera_control_page),
             ("Scoreboard", scoreboard_page.build_page(context)),
             ("Remote Pages", remote_pages_page.build_page(context)),

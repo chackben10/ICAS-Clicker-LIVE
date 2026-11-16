@@ -102,6 +102,18 @@ def router(context) -> APIRouter:
     async def automation_state() -> dict:
         return _automation_payload(context.ptz_automation.snapshot())
 
+    @api.get("/subject-tracking")
+    async def subject_tracking_state() -> dict:
+        return subject_tracking_payload(context)
+
+    @api.post("/subject-tracking")
+    async def set_subject_tracking(request: Request, payload: dict) -> dict:
+        _require_privileged(request, context)
+        if type(payload.get("enabled")) is not bool:
+            raise HTTPException(status_code=422, detail="enabled must be true or false")
+        await context.subject_tracking_control.set_enabled(payload["enabled"])
+        return subject_tracking_payload(context)
+
     @api.post("/automation/configure")
     async def configure_automation(request: Request, payload: dict) -> dict:
         _require_privileged(request, context)
@@ -195,6 +207,17 @@ def _require_privileged(request: Request, context) -> None:
     headers = {key.casefold(): value for key, value in request.headers.items()}
     if not is_authorized(headers, context.config.api, privileged=True):
         raise HTTPException(status_code=401, detail="A privileged Production Hub token is required")
+
+
+def subject_tracking_payload(context) -> dict:
+    snapshot = context.ptz_automation.snapshot()
+    return {
+        "enabled": snapshot.armed and snapshot.mode == "subject",
+        "requested": context.subject_tracking_control.requested(),
+        "state": snapshot.state.value,
+        "message": snapshot.message,
+        "motionAuthority": snapshot.motion_authority,
+    }
 
 
 def _automation_payload(snapshot) -> dict:

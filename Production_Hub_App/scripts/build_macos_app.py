@@ -238,6 +238,8 @@ def build_app(
         f"{remote_pages}:remote_pages",
         "--add-data",
         f"{icon_path}:assets",
+        "--add-data",
+        f"{APP_ROOT / 'stream_deck'}:stream_deck",
         "--add-binary",
         f"{native_video_bridge}:ProductionHubNative",
         "--collect-all",

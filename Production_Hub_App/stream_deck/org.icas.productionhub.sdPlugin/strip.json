@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/layout.json",
+  "id": "production-hub-strip",
+  "items": [
+    {
+      "key": "title",
+      "type": "text",
+      "rect": [
+        8,
+        4,
+        184,
+        24
+      ],
+      "font": {
+        "size": 13,
+        "weight": 600
+      },
+      "alignment": "left",
+      "text-overflow": "ellipsis"
+    },
+    {
+      "key": "value",
+      "type": "text",
+      "rect": [
+        8,
+        30,
+        184,
+        40
+      ],
+      "font": {
+        "size": 17,
+        "weight": 600
+      },
+      "alignment": "left",
+      "text-overflow": "ellipsis"
+    },
+    {
+      "key": "hint",
+      "type": "text",
+      "rect": [
+        8,
+        76,
+        184,
+        20
+      ],
+      "font": {
+        "size": 12,
+        "weight": 600
+      },
+      "alignment": "left",
+      "text-overflow": "ellipsis"
+    }
+  ]
+}
