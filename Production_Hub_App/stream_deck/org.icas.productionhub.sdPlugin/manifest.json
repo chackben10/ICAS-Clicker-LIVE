@@ -3,7 +3,7 @@
   "Name": "Production Hub",
   "Description": "Local service cues, pads, presentation settings and PTZ subject tracking.",
   "Author": "ICAS",
-  "Version": "1.0.0.0",
+  "Version": "1.1.0.0",
   "SDKVersion": 2,
   "CodePath": "plugin.mjs",
   "Nodejs": {

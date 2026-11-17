@@ -213,6 +213,8 @@ def build_app(
     spec_path = BUILD_ROOT / "spec"
     for directory in (pyinstaller_work, spec_path):
         directory.mkdir(parents=True, exist_ok=True)
+    setup_directory = BUILD_ROOT / "stream_deck_setup"
+    run([sys.executable, str(APP_ROOT / "scripts" / "export_stream_deck.py"), str(setup_directory)])
     command = [
         sys.executable,
         "-m",
@@ -240,6 +242,8 @@ def build_app(
         f"{icon_path}:assets",
         "--add-data",
         f"{APP_ROOT / 'stream_deck'}:stream_deck",
+        "--add-data",
+        f"{setup_directory}:stream_deck_setup",
         "--add-binary",
         f"{native_video_bridge}:ProductionHubNative",
         "--collect-all",

@@ -266,7 +266,8 @@
         "testing/tests/contracts/test_api_routes.py::test_every_explicit_fastapi_route_has_a_contract_scenario",
         "testing/tests/contracts/test_api_routes.py::test_auth_cors_logging_and_secret_redaction_contracts",
         "testing/tests/unit/test_stream_deck.py::test_stream_deck_state_and_atomic_configuration_contract",
-        "testing/tests/unit/test_stream_deck.py::test_tracking_desired_state_start_cancel_and_auth_contract"
+        "testing/tests/unit/test_stream_deck.py::test_tracking_desired_state_start_cancel_and_auth_contract",
+        "testing/tests/unit/test_stream_deck.py::test_input_monitor_receipts_test_mode_auth_and_editable_styles"
       ],
       "features": [
         "GET /",
@@ -343,7 +344,11 @@
         "GET /api/stream-deck/state",
         "POST /api/stream-deck/config",
         "GET /api/camera/subject-tracking",
-        "POST /api/camera/subject-tracking"
+        "POST /api/camera/subject-tracking",
+        "POST /api/stream-deck/input",
+        "POST /api/stream-deck/input-result",
+        "GET /api/stream-deck/inputs",
+        "POST /api/stream-deck/test-mode"
       ]
     },
     "web_controls": {
@@ -364,7 +369,12 @@
         "testing/tests/unit/test_stream_deck.py::test_stream_deck_plugin_operator_workflows",
         "testing/tests/unit/test_stream_deck.py::test_stream_deck_setup_export_contains_all_keys_dials_and_offline_assets",
         "testing/tests/unit/test_stream_deck.py::test_shipped_plugin_handles_elgato_registration_key_and_strip_events",
-        "testing/tests/unit/test_stream_deck.py::test_tracking_request_can_be_cancelled_from_another_server_loop"
+        "testing/tests/unit/test_stream_deck.py::test_tracking_request_can_be_cancelled_from_another_server_loop",
+        "testing/tests/unit/test_stream_deck.py::test_requested_operator_layout_and_blank_dials",
+        "testing/tests/unit/test_stream_deck.py::test_input_monitor_receipts_test_mode_auth_and_editable_styles",
+        "testing/tests/desktop/test_stream_deck_editor.py::test_editor_styles_choices_and_physical_input_monitor",
+        "testing/tests/unit/test_stream_deck.py::test_production_hub_keeps_dev_test_mode_and_receipts_out_of_release",
+        "testing/tests/desktop/test_stream_deck_editor.py::test_production_editor_has_setup_help_and_no_developer_monitor"
       ],
       "features": [
         "home_presets",
@@ -380,7 +390,31 @@
         "navigation",
         "offline_reconnect",
         "layout_editor",
-        "export_setup"
+        "export_setup",
+        "clear_music_home_key",
+        "unused_dials",
+        "displayed_dial_selection_runs_cue",
+        "basic_service_logo_default",
+        "presentation_macro_default",
+        "static_two_line_dial_names",
+        "paired_cue_key_design",
+        "selected_names_on_keys",
+        "color_family_touch_strip",
+        "pad_note_tiles",
+        "pads_audio_toolbar",
+        "plain_text_audio_status",
+        "pad_track_error_recovery",
+        "four_selector_colors",
+        "matching_logo_macro_picker_design",
+        "live_status_tiles",
+        "consistent_menu_navigation",
+        "editable_shared_styles",
+        "physical_input_receipts",
+        "input_test_mode",
+        "physical_control_coverage",
+        "production_editor_without_dev_monitor",
+        "production_setup_helper",
+        "production_bundled_installers"
       ]
     }
   }

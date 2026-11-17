@@ -14,24 +14,23 @@ The current page in this checkout uses its own origin when served from Hub’s l
 
 The + XL has four rows of nine LCD keys. The default home page leaves gaps for the eye and hand. Every live action uses a short label and an icon. Folder keys have a folder icon and chevron. Toggles spell out ON or OFF. A red clear symbol is paired with the word “Clear.” Page titles, pending actions, and connection faults are readable in words.
 
-| Home | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+| Row | A | B | C | D | E | F | G | H | I |
 |---|---|---|---|---|---|---|---|---|---|
-| Row 1 | Opening Cue | Camera | Show Slides | Service Logo | Testimonies | Run Macro | — | — | Closing Cue |
-| Row 2 | — | — | — | Pick Service Logo › | Pick Testimony Logo › | Pick Macro › | — | Pads › | NSC Setup |
-| Row 3 | Auto-show ON/OFF | Clicker Can Present ON/OFF | Focus Time ON/OFF | PTZ Auto-track ON/OFF | Settings › | — | — | — | Status › |
-| Row 4 | — | — | — | — | — | — | Camera + Clear Slide | Logo + Clear Slide | Clear Slide |
+| 1 | Stream Beginning | Camera | Show Slides | Service Logo | Testimonies | Ending Stream | — | NSC Setup | Status |
+| 2 | — | Camera + Clear Slide | Clear Slide | Logo + Clear Slide | — | — | — | — | — |
+| 3 | Auto-Show | Clicker Can Present | Focus Time | PTZ Auto-Track | Pads | Run Macro | — | — | — |
+| 4 | — | — | — | — | Clear Music | — | — | — | — |
 
-The opening and closing cues load the corresponding announcements and OBS scenes. Label them “Opening Cue” and “Closing Cue” because the stream transport is a separate operation. The three clears occupy fixed, separated-from-routine positions and run immediately on one press. Clear Slide alone clears the ProPresenter slide layer. Show the selected logo or macro on the associated run key. Use two-line labels and a full-name view for similar or long names. A check mark in a picker denotes a saved selection. Reserve any on-air indicator for fresh, observed output.
+The opening and closing cues load the corresponding announcements and OBS scenes. The requested labels are “Stream Beginning” and “Ending Stream”; these cues do not independently start or stop the streaming transport. The three slide clears sit directly below their corresponding top-row cues and run immediately on one press. Clear Music clears the audio layer through `/audio/clear`. Clear Slide alone clears the ProPresenter slide layer. Show the selected logo or macro on the associated run key. Use two-line labels and a full-name view for similar or long names. A check mark in a picker denotes a saved selection. Reserve any on-air indicator for fresh, observed output.
 
 ### Menus and dials
 
 - **Logos and macros.** A picker displays current items from Hub with one labeled key per item. Pressing an item saves the selection and returns Home. The next press on Service Logo, Testimonies, or Run Macro executes it. The two logo selections are independent. Use logo UUIDs and the macro identifier supported by the existing API (currently its name). If a saved item disappears, show “Choose logo” or “Choose macro” and require a valid choice.
 - **Pads.** Open Pads, choose a playlist, then tap a track to play it immediately. Show the returned Now Playing name and a clearly labeled Clear Pads key. A track’s display label may be shortened while its command uses the original playlist and track names. Stay on the track page so the operator can change musical keys quickly.
 - **Navigation.** Back returns one level, Home exits the menu, and Previous/Next page long lists. Keep these keys in the same bottom-row positions on every submenu. Read out the menu name and page count on the strip. Refresh a changed list without moving a different action under an in-progress press. Empty, removed, and unavailable items get explicit feedback.
-- **Dials 1–3.** Browse service logos, testimony logos, and macros respectively. Turn to preview and push to save. Tap the corresponding strip segment to open the key-based picker. The press to run stays on Home.
-- **Dial 4.** Adjust Presentation Focus Time in 0.5-second increments, within the page’s 0–3600-second range. Push to apply. The independent enable switch stays on Home.
-- **Dial 5.** Browse pad playlists. Push to open the selected track grid. The keys on that grid play audio.
-- **Dial 6.** Show Hub/ProPresenter/OBS status and last result. Turn to inspect details. Push or tap to open Status. If a command is only acknowledged, display “Sent.” If its result is unknown, say so.
+- **Dials A–C.** Browse service logos, testimony logos, and macros respectively. Dial A controls Service Logo and Logo + Clear Slide; Dial B independently controls Testimonies. Empty logo choices default to Basic Service Logo when available. An empty macro choice defaults to Presentation Macro when available; saved choices are retained. Dial names use two stationary lines instead of a scrolling marquee; long macro names omit the redundant trailing word Macro while preserving the full command identifier and picker label. Turn to browse; pressing a cue uses the exact choice currently displayed on its dial and saves it. Push also saves without running a cue. Tap the corresponding touch-strip segment to open a picker, then tap a named key to save and return Home. Picking an item clears any older dial preview.
+- **Dial D.** Adjust Presentation Focus Time in 0.5-second increments, within the page’s 0–3600-second range. Push to apply. The independent enable switch stays on Home.
+- **Dials E and F.** Unused: their touch-strip segments are blank, and rotating, pressing, or tapping them has no effect. Status stays on 1I and Pads on 3E.
 - **Settings.** Include Refresh Lists, Test Hub, last action/result, PTZ Auto-track, and current presentation controls. OBS Dock Mode, browser size, and light/dark/system theme remain available in the web UI. In the Hub deck editor provide a hardware preview, legible label sizes, and high-contrast colors for the physical equivalent.
 
 ## Implementation on main
@@ -80,3 +79,27 @@ The full test environment blocks local listening sockets. The final fast suite r
 - [Elgato SDK key titles and images](https://docs.elgato.com/streamdeck/sdk/guides/keys/)
 - [Elgato SDK dials and touch-strip feedback](https://docs.elgato.com/streamdeck/sdk/v1/guides/dials/)
 - Repository references include root `control.html`, `production_hub/api/server.py`, `production_hub/core/config/defaults.py`, `production_hub/api/routes/presets.py`, and `production_hub/ui/pages/extensions_page.py`. Package paths are relative to `Production_Hub_App/`.
+
+## Paired Cues visual design
+
+Keys use large category-colored icons with dark surfaces. Stream Beginning and NSC Setup are yellow/orange; Status is grey. Only Camera + Clear Slide and Logo + Clear Slide have a bottom + Clear Slide band, with their base cue as the title. Clear Slide and Clear Music use a full red treatment. Service Logo, Testimonies, Logo + Clear Slide, and Run Macro display their current selected names. The macro touch-strip segment uses a purple accent; its names remain stationary on two lines. Unused keys and dials are blank.
+
+## Pads screen cleanup
+
+Pad playlists use purple folder tiles. Recognizable musical-key track names use large note labels; only display labels lose their audio file extensions, while trigger requests retain the complete playlist and track identifiers. Pads pages keep a fixed bottom row: Back/Playlists (4A), Home (4B), Previous (4C), Next (4D), Clear Music (4E), playlist/page details (4F), reported Now Playing (4G), and Refresh (4H). Unavailable paging controls are dimmed and inactive. Failed track loading shows Tracks unavailable / Check ProPresenter with a refresh action. No audio is started by navigating or refreshing. The active audio endpoint accepts plain names and legacy item-prefixed names. Each active touch-strip section has its own color: Service Logo blue, Testimonies teal, Macro purple, Focus Time amber. Dials E/F stay blank.
+
+## Matching logo, macro and Status menus
+
+Logo and macro pickers use blue Service Logo tiles, teal Testimony Logo tiles and purple Macro tiles, with name-focused text and a Selected badge. Their bottom row uses Back, Home, Previous, Next, page details, current selection and Refresh, with unavailable paging dimmed. Choosing a tile saves its original identifier and returns Home without running a cue. Status shows separate Hub, ProPresenter, OBS, scene, tracking and last-action tiles; cached integration states become Unknown if Hub disconnects. Status refresh does not send output cues.
+
+## Hub editor and physical input verification
+
+The Stream Deck page edits key actions, labels, icons, backgrounds, optional per-key accents, positions, dial assignments, saved logo/macro/playlist choices and shared picker/dial color families. Apply persists changes with a revision check; the plugin reads them from Hub. Names of source logos/macros remain managed by Hub Input Lists.
+
+In Production Hub Dev, the Live input monitor receives every physical key-down, dial turn, dial push and touch-strip tap, including unused controls. It shows Hub receipt time, row/column or dial letter, input, current page, displayed action and handling result. Coverage counts are separate for all 36 keys, six dials and six touch areas. Logs are bounded and do not include tokens or endpoint inputs. Clear input check resets the monitor.
+
+Input-test mode is persisted separately and shown on the strip. It permits local menu navigation and browsing but blocks cue, clear, audio, tracking and focus-time writes. Picker selection in test mode returns Home without saving. Receipt in Hub is distinct from a successful downstream action. Turn input-test mode off to test live cues. In Dev, the plugin requires an input acknowledgement before handling a physical event; duplicate acknowledged event identifiers are not executed twice.
+
+## Production release
+
+The installed Production Hub app includes this editor and a bottom setup helper. The signed app bundles both installers; versioned copies and setup instructions live under `releases/stream-deck/1.1.0/`. Production has no live input monitor or monitor timer, ignores the separately persisted Dev test-mode setting, and handles cues directly. Production Hub Dev retains the monitor and input-test workflow. See the release verification document for the distinction between automated software checks and outstanding booth rehearsal.

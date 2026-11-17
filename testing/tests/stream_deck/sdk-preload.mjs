@@ -11,7 +11,7 @@ const state = {
 };
 globalThis.fetch = async (url, options) => {
     calls.push({path:url.pathname,method:options.method,body:options.body ? JSON.parse(options.body) : undefined});
-    const result = url.pathname === '/api/stream-deck/state' ? state : url.pathname === '/preset' ? {ok:true} : {items:[]};
+    const result = url.pathname === '/api/stream-deck/state' ? state : url.pathname === '/preset' ? {ok:true} : url.pathname === '/api/stream-deck/input' ? {received:true,testMode:false} : url.pathname === '/api/stream-deck/input-result' ? {ok:true} : {items:[]};
     return new Response(JSON.stringify(result),{status:200});
 };
 class Socket extends EventTarget {
@@ -37,7 +37,7 @@ class Socket extends EventTarget {
                 this.incoming({event:'keyUp',context:'key',payload:{}});
             },20);
             setTimeout(() => {
-                const output = {calls,registered:this.messages.some(value=>value.event === 'registerPlugin' && value.uuid === 'fixture'),renderedKey:this.messages.some(value=>value.event==='setImage'),renderedStrip:this.messages.some(value=>value.event==='setFeedback')};
+                const output = {keyTitleCleared:this.messages.some(value=>value.event==='setTitle' && value.context==='key' && value.payload.title===''),dialTitleNamed:this.messages.some(value=>value.event==='setTitle' && value.context==='dial' && value.payload.title.startsWith('Focus Time')),calls,registered:this.messages.some(value=>value.event === 'registerPlugin' && value.uuid === 'fixture'),renderedKey:this.messages.some(value=>value.event==='setImage'),renderedStrip:this.messages.some(value=>value.event==='setFeedback')};
                 process.stdout.write(JSON.stringify(output)+'\n');
                 this.dispatchEvent(new Event('close'));
             },100);

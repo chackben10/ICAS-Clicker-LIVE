@@ -1,6 +1,7 @@
+import {handleDeckInput} from '../../../Production_Hub_App/stream_deck/org.icas.productionhub.sdPlugin/input.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { HubDeck, keyImage } from '../../../Production_Hub_App/stream_deck/org.icas.productionhub.sdPlugin/engine.mjs';
+import { HubDeck, keyImage, dialText, stripSurface } from '../../../Production_Hub_App/stream_deck/org.icas.productionhub.sdPlugin/engine.mjs';
 
 function fixture() {
     const calls = [];
@@ -68,7 +69,7 @@ test('macro and pad commands retain complete identifiers', async () => {
     await deck.press(0);
     assert.ok(calls.some(([route, data]) => route === '/audio/trigger' && data.track === 'C (Major).wav' && data.playlist === 'Pads'));
     assert.equal(deck.nowPlaying, 'C (Major).wav');
-    await deck.press(35);
+    await deck.press(31);
     assert.ok(calls.some(([route]) => route === '/audio/clear'));
     await deck.press(27);
     assert.equal(deck.page, 'pads');
@@ -211,4 +212,306 @@ test('key images escape operator labels and expose state in words', () => {
     assert.ok(svg.includes('&lt;script&gt;'));
     assert.ok(svg.includes('OFF'));
     assert.ok(!svg.includes('<script>'));
+});
+
+
+test('dial headers identify their controls online and offline', async () => {
+    const { deck } = fixture();
+    const titles = ['Service Logo', 'Testimony Logo', 'Macro', 'Focus Time', 'Pad Playlist', 'Status'];
+    assert.deepEqual(titles.map((_, i) => deck.feedback(i).title), [...titles.slice(0, 4), '', '']);
+    await deck.refresh();
+    assert.deepEqual(titles.map((_, i) => deck.feedback(i).title), titles);
+});
+
+
+test('home cues use the choice displayed on their dial without a separate push', async () => {
+    const { deck, calls, config } = fixture();
+    config.slots[0] = { command: 'service_logo', label: 'Service Logo' };
+    config.slots[1] = { command: 'testimonies', label: 'Testimonies' };
+    config.slots[2] = { command: 'macro', label: 'Run Macro' };
+    await deck.refresh();
+    await deck.loadLists();
+    await deck.rotate(0, 1);
+    assert.equal(deck.feedback(0).value, 'Testimony');
+    assert.equal(deck.cells()[0].subtitle, 'Testimony');
+    await deck.press(0);
+    assert.deepEqual(calls.filter(([route]) => route === '/preset').at(-1)[1], {preset: 'service_logo', service_logo_uuid: 'logo-2'});
+    await deck.rotate(1, 1);
+    await deck.press(1);
+    assert.deepEqual(calls.filter(([route]) => route === '/preset').at(-1)[1], {preset: 'testimonies', service_logo_uuid: 'logo-1'});
+    await deck.rotate(2, 1);
+    await deck.press(2);
+    assert.deepEqual(calls.filter(([route]) => route === '/macro').at(-1)[1], {macro_name:'Worship', name:'Worship'});
+});
+
+test('touch pickers replace pending dial previews and return home', async () => {
+    const { deck } = fixture();
+    await deck.refresh();
+    await deck.loadLists();
+    await deck.rotate(0, 1);
+    await deck.touch(0);
+    assert.equal(deck.page, 'service_picker');
+    await deck.press(0);
+    assert.equal(deck.page, 'home');
+    assert.equal(deck.feedback(0).value, 'Sunday');
+    await deck.touch(1);
+    assert.equal(deck.page, 'testimony_picker');
+    await deck.touch(2);
+    assert.equal(deck.page, 'macro_picker');
+});
+
+test('unused dials stay blank and never issue requests', async () => {
+    const { deck, calls, config } = fixture();
+    config.dials[4] = config.dials[5] = 'blank';
+    await deck.refresh();
+    calls.length = 0;
+    for (const index of [4, 5]) {
+        assert.deepEqual(deck.feedback(index), {title:'', value:'', hint:''});
+        await deck.rotate(index, 1);
+        await deck.push(index);
+        await deck.touch(index);
+    }
+    assert.deepEqual(calls, []);
+});
+
+test('empty logo selectors default independently to Basic Service Logo', async () => {
+    const { deck, config, responses } = fixture();
+    config.selections.service_logo = config.selections.testimony_logo = '';
+    responses['/service_logos'].items.push({uuid:'basic', name:'Basic Service Logo'});
+    await deck.refresh();
+    await deck.loadLists();
+    assert.equal(deck.selections().service_logo, 'basic');
+    assert.equal(deck.selections().testimony_logo, 'basic');
+    assert.equal(deck.feedback(0).value, 'Basic Service Logo');
+    assert.equal(deck.feedback(1).value, 'Basic Service Logo');
+});
+
+test('Clear Music sends only the audio clear command', async () => {
+    const { deck, config, calls } = fixture();
+    config.slots[31] = {command:'clear_pads', label:'Clear Music'};
+    await deck.refresh();
+    await deck.press(31);
+    assert.deepEqual(calls.filter(([, payload]) => payload !== undefined), [['/audio/clear', {}]]);
+});
+
+
+test('connecting after Hub starts loads logo names without replaying cues', async () => {
+    const { deck, calls, request } = fixture();
+    deck.request = async () => { throw Error('Hub offline'); };
+    await deck.refresh();
+    assert.equal(deck.connected, false);
+    deck.request = request;
+    calls.length = 0;
+    await deck.refresh();
+    assert.equal(deck.feedback(0).value, 'Sunday');
+    assert.equal(deck.feedback(1).value, 'Testimony');
+    assert.deepEqual(calls.filter(([, payload]) => payload !== undefined), []);
+});
+
+
+test('empty macro choice defaults to Presentation Macro without replacing saved choices', async () => {
+    const { deck, config, responses } = fixture();
+    config.selections.macro = '';
+    responses['/macros'].items.push({name:'Presentation Macro'});
+    await deck.refresh();
+    assert.equal(deck.selections().macro, 'Presentation Macro');
+    await deck.saveSelection('macro', 'Worship');
+    await deck.loadLists();
+    assert.equal(deck.selections().macro, 'Worship');
+});
+
+test('dial names stay on two static lines with distinct presentation variants', () => {
+    const names = ['Presentation Macro', 'Presentation Streamer Macro', 'Presentation Picture-in-Picture Macro', 'Presentation Fullscreen Macro'];
+    const shown = names.map(value => dialText({title:'Macro', value}));
+    assert.deepEqual(shown, [
+        {value:'Presentation Macro', valueDetail:''},
+        {value:'Presentation', valueDetail:'Streamer'},
+        {value:'Presentation', valueDetail:'Picture-in-Picture'},
+        {value:'Presentation', valueDetail:'Fullscreen'},
+    ]);
+    assert.equal(new Set(shown.map(value => JSON.stringify(value))).size, names.length);
+    assert.deepEqual(dialText({title:'Service Logo',value:'Basic Service Logo'}), {value:'Basic Service Logo', valueDetail:''});
+    assert.deepEqual(dialText({title:'',value:''}), {value:'', valueDetail:''});
+});
+
+
+test('paired cues use clear bands only on combined actions and retain selected names', () => {
+    const svg = cell => Buffer.from(keyImage(cell).split(',')[1], 'base64').toString();
+    for (const command of ['camera','show_slides','clear_slide','service_logo','macro','nsc_setup','status']) {
+        assert.doesNotMatch(svg({command,label:command,icon:'cue',subtitle:''}), /data-role="clear-band"/);
+    }
+    const camera = svg({command:'camera_clear',label:'Camera',subtitle:'',icon:'camera'});
+    assert.match(camera, /data-icon="camera"/);
+    assert.match(camera, /data-role="clear-band"/);
+    assert.match(camera, />Camera<\/text>/);
+    assert.equal((camera.match(/>\+ Clear Slide<\/text>/g)||[]).length, 1);
+    const logo = svg({command:'logo_clear',label:'Service Logo',subtitle:'Basic Service Logo',icon:'logo'});
+    assert.match(logo, /data-icon="logo"/);
+    assert.match(logo, />Basic Service Logo<\/text>/);
+    const macro = svg({command:'macro',label:'Run Macro',subtitle:'Presentation Picture-in-Picture Macro',icon:'macro'});
+    assert.match(macro, />Presentation<\/text>/);
+    assert.match(macro, />Picture-in-Picture<\/text>/);
+    assert.match(svg({command:'stream_beginning',label:'Stream Beginning',subtitle:''}), /data-icon="broadcast"/);
+    assert.match(svg({command:'nsc_setup',label:'NSC Setup',subtitle:''}), /#ffc354/);
+    assert.match(svg({command:'status',label:'Status',subtitle:''}), /#b7c1cf/);
+    assert.match(svg({command:'clear_slide',label:'Clear Slide',subtitle:''}), /#602a39/);
+    assert.match(svg({command:'auto_show',label:'Auto-Show',subtitle:'OFF'}), /cx="32"/);
+    assert.match(svg({command:'auto_show',label:'Auto-Show',subtitle:'ON'}), /cx="68"/);
+    const blank = svg({command:'blank',label:'',subtitle:''});
+    assert.doesNotMatch(blank, /data-icon|<text/);
+});
+
+test('color family strip highlights macro and leaves unused dials empty', () => {
+    const svg = command => Buffer.from(stripSurface(command).split(',')[1], 'base64').toString();
+    assert.match(svg('macro'), /#302b40/);
+    assert.match(svg('macro'), /#bb9bed/);
+    assert.doesNotMatch(svg('blank'), /<text|#bb9bed/);
+});
+
+
+test('pads use clear names, a fixed audio toolbar and plain-text playback status', async () => {
+    const {deck,responses,config,calls} = fixture();
+    config.slots[0] = {command:'pads',label:'Pads'};
+    responses['/audio/active'] = 'C (Major)';
+    await deck.refresh();
+    await deck.press(0);
+    assert.equal(deck.cells()[0].subtitle, 'Selected playlist');
+    assert.equal(deck.cells()[31].command, 'clear_pads');
+    await deck.press(0);
+    assert.equal(deck.cells()[0].label, 'C (Major)');
+    assert.equal(deck.cells()[0].track, 'C (Major).wav');
+    assert.equal(deck.cells()[33].subtitle, 'C (Major)');
+    assert.equal(deck.cells()[34].command, 'refresh_audio');
+    assert.equal(deck.cells()[29].command, 'info');
+    assert.equal(deck.cells()[30].command, 'info');
+    assert.deepEqual(calls.filter(([route]) => route === '/audio/trigger'), []);
+    const svg=Buffer.from(keyImage(deck.cells()[0]).split(',')[1],'base64').toString();
+    assert.match(svg, />C<\/text>/);
+    assert.match(svg, />Major<\/text>/);
+});
+
+test('unavailable pad tracks show a recoverable screen and never play audio', async () => {
+    const {deck,request,calls} = fixture();
+    await deck.refresh();
+    deck.request = async (route,payload) => {
+        if (route.startsWith('/audio/tracks')) throw Error('ProPresenter offline');
+        return request(route,payload);
+    };
+    await deck.perform(()=>deck.open('tracks','Pads'));
+    assert.equal(deck.page, 'tracks');
+    assert.equal(deck.cells()[0].label, 'Tracks unavailable');
+    assert.equal(deck.cells()[0].subtitle, 'Check ProPresenter');
+    assert.equal(deck.cells()[34].command, 'refresh_audio');
+    await deck.press(0);
+    assert.deepEqual(calls.filter(([route])=>route==='/audio/trigger'), []);
+});
+
+test('each active selector has its own color and unused segments stay neutral', () => {
+    const svg=command=>Buffer.from(stripSurface(command).split(',')[1],'base64').toString();
+    for (const [command,color] of [['service_logo','#79c4ff'],['testimony_logo','#71d0ca'],['macro','#bb9bed'],['focus','#ffc354']]) assert.match(svg(command),new RegExp(color));
+    assert.doesNotMatch(svg('blank'), /#79c4ff|#71d0ca|#bb9bed|#ffc354/);
+});
+
+
+test('logo and macro pickers share the new toolbar and show saved selections', async () => {
+    const {deck,calls} = fixture();
+    await deck.refresh();
+    for (const [page,icon,color] of [['service_picker','logo','#223346'],['testimony_picker','logo','#203a3c'],['macro_picker','macro','#302b40']]) {
+        await deck.open(page);
+        const cells=deck.cells();
+        assert.equal(cells[0].icon,icon);
+        assert.equal(cells[0].color,color);
+        assert.ok(cells.some(value=>value.chosen));
+        assert.equal(cells[27].icon,'back');
+        assert.equal(cells[28].icon,'home');
+        assert.equal(cells[29].command,'info');
+        assert.equal(cells[30].command,'info');
+        assert.equal(cells[34].command,'refresh_menu');
+        assert.match(cells[32].label,/Selected/);
+        const chosen=cells.find(value=>value.chosen);
+        const svg=Buffer.from(keyImage(chosen).split(',')[1],'base64').toString();
+        assert.match(svg, /✓ Selected/);
+    }
+    assert.deepEqual(calls.filter(([,payload])=>payload!==undefined), []);
+});
+
+test('status tiles update with live state, retain unknowns and issue no cues', async () => {
+    const {deck,calls,state} = fixture();
+    state.integrations=[{name:'ProPresenter',status:'Offline'},{name:'OBS',status:'Connected'}];
+    await deck.refresh();
+    await deck.open('status');
+    let cells=deck.cells();
+    assert.equal(cells[0].subtitle,'Connected');
+    assert.equal(cells[1].health,'bad');
+    assert.equal(cells[2].health,'good');
+    assert.equal(cells[3].subtitle,'Unknown');
+    state.integrations[0].status='Connected';
+    await deck.refresh();
+    cells=deck.cells();
+    assert.equal(cells[1].subtitle,'Connected');
+    assert.equal(cells[1].health,'good');
+    deck.connected = false;
+    cells = deck.cells();
+    assert.equal(cells[1].subtitle,'Unknown');
+    assert.equal(cells[1].health,'neutral');
+    assert.equal(cells[4].subtitle,'Unknown');
+    assert.equal(cells[34].command,'refresh_menu');
+    assert.deepEqual(calls.filter(([,payload])=>payload!==undefined), []);
+});
+
+
+test('input-test mode logs every control and blocks live cues, clears and focus writes', async () => {
+    const {deck,config,request,calls,state} = fixture();
+    state.testMode = true;
+    config.dials[5] = 'blank';
+    config.slots[0] = {command:'camera',label:'Camera'};
+    config.slots[1] = {command:'clear_pads',label:'Clear Music'};
+    config.slots[2] = {command:'service_picker',label:'Logos'};
+    await deck.refresh();
+    const telemetry=[];
+    const monitored = async (route,payload) => {
+        if (route === '/api/stream-deck/input') {telemetry.push(payload);return {received:true,testMode:true};}
+        if (route === '/api/stream-deck/input-result') {telemetry.push(payload);return {ok:true};}
+        return request(route,payload);
+    };
+    calls.length=0;
+    for (const slot of [0,1,35]) await handleDeckInput(deck,monitored,{controller:'Keypad',slot},'keyDown',{},'key-'+slot);
+    await handleDeckInput(deck,monitored,{controller:'Encoder',slot:3},'dialDown',{},'focus-push');
+    await handleDeckInput(deck,monitored,{controller:'Encoder',slot:5},'touchTap',{},'blank-touch');
+    await handleDeckInput(deck,monitored,{controller:'Encoder',slot:3},'dialRotate',{ticks:2},'focus-turn');
+    assert.equal(telemetry.filter(value=>value.type).length,6);
+    assert.deepEqual(calls.filter(([,payload])=>payload!==undefined),[]);
+    await handleDeckInput(deck,monitored,{controller:'Keypad',slot:2},'keyDown',{},'open-logos');
+    assert.equal(deck.page,'service_picker');
+    assert.ok(telemetry.filter(value=>value.status).every(value=>value.status==='Test only'));
+});
+
+test('unacknowledged and duplicate input never runs an action', async () => {
+    const {deck,config,calls} = fixture();
+    config.slots[0] = {command:'camera',label:'Camera'};
+    await deck.refresh();calls.length=0;
+    await assert.rejects(handleDeckInput(deck,async()=>({received:false}),{controller:'Keypad',slot:0},'keyDown'),/acknowledge/);
+    await handleDeckInput(deck,async()=>({received:true,duplicate:true}),{controller:'Keypad',slot:0},'keyDown');
+    assert.deepEqual(calls,[]);
+});
+
+test('editable names, icons, accents and display styles reach the rendered output', () => {
+    const svg=Buffer.from(keyImage({command:'camera_clear',label:'My Camera',icon:'slides',accent:'#123456',subtitle:''}).split(',')[1],'base64').toString();
+    assert.match(svg,/>My Camera<\/text>/);
+    assert.match(svg,/data-icon="slides"/);
+    assert.match(svg,/#123456/);
+    const strip=Buffer.from(stripSurface('macro',{macro:{accent:'#abcdef',background:'#102030'}}).split(',')[1],'base64').toString();
+    assert.match(strip,/#abcdef/);assert.match(strip,/#102030/);
+});
+
+
+test('production input uses live actions without developer telemetry or stale test mode', async () => {
+    const {deck,state,config,request,calls} = fixture();
+    state.inputMonitoring=false;state.testMode=false;
+    config.slots[0]={command:'camera',label:'Camera'};
+    await deck.refresh();deck.testMode=true;calls.length=0;
+    await handleDeckInput(deck,request,{controller:'Keypad',slot:0},'keyDown');
+    assert.equal(deck.testMode,false);
+    assert.deepEqual(calls.filter(([,payload])=>payload!==undefined),[['/preset',{preset:'camera'}]]);
+    assert.ok(!calls.some(([path])=>path.includes('/input')));
 });

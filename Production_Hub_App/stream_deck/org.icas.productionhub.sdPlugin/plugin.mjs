@@ -1,5 +1,6 @@
+import { handleDeckInput } from './input.mjs';
 import { readFile } from 'node:fs/promises';
-import { HubDeck, keyImage } from './engine.mjs';
+import { HubDeck, keyImage, dialText, stripSurface } from './engine.mjs';
 
 const args = new Map();
 for (let index = 2; index < process.argv.length - 1; index += 2) args.set(process.argv[index], process.argv[index + 1]);
@@ -56,17 +57,15 @@ function render() {
     const cells = deck.cells();
     for (const [context, action] of contexts) {
         const feedback = deck.feedback(action.slot);
-        if (String(feedback.value).length > 24) {
-            const text = `${feedback.value}     `;
-            const offset = Math.floor(Date.now() / 1500) * 5 % text.length;
-            feedback.value = (text + text).slice(offset, offset + 24);
-        }
-        feedback.hint = deck.busy ? 'Working' : deck.page === 'tracks' ? `Playing ${deck.nowPlaying || '—'}` : 'Turn · push · tap';
+        Object.assign(feedback, dialText(feedback));
+        feedback.surface = stripSurface(deck.dialCommand(action.slot), deck.config?.styles);
+        feedback.hint = deck.dialCommand(action.slot) === 'blank' || (action.slot >= 4 && !deck.config) ? '' : deck.testMode ? 'INPUT TEST · no live cues' : deck.busy ? 'Working' : deck.page === 'tracks' ? `Playing ${deck.nowPlaying || '—'}` : deck.dialCommand(action.slot) === 'focus' ? 'Turn · press to save' : 'Turn · tap for list';
         const payload = action.controller === 'Encoder'
             ? { event: 'setFeedback', payload: feedback }
             : { event: 'setImage', payload: { image: keyImage(cells[action.slot]), target: 0 } };
         const serialized = JSON.stringify(payload);
         if (action.lastRender !== serialized) {
+            if (action.controller === 'Encoder') send('setTitle', context, { title: feedback.title, target: 0 });
             send(payload.event, context, payload.payload);
             action.lastRender = serialized;
         }
@@ -87,7 +86,7 @@ websocket.addEventListener('message', async message => {
         if (event.event === 'didReceiveGlobalSettings') {
             settings = { ...settings, ...payload.settings };
             await deck.refresh();
-            if (deck.connected) await deck.perform(() => deck.loadLists());
+
         } else if (event.event === 'willAppear' || event.event === 'didReceiveSettings') {
             const controller = payload.controller || 'Keypad';
             const slot = Number(payload.settings?.slot ?? (payload.coordinates?.column + (controller === 'Keypad' ? 9 * payload.coordinates?.row : 0)));
@@ -104,10 +103,7 @@ websocket.addEventListener('message', async message => {
         } else {
             const action = contexts.get(context);
             if (!action) return;
-            if (event.event === 'keyDown') await deck.press(action.slot);
-            if (event.event === 'dialRotate') await deck.rotate(action.slot, payload.ticks);
-            if (event.event === 'dialDown') await deck.push(action.slot);
-            if (event.event === 'touchTap') await deck.touch(action.slot);
+            await handleDeckInput(deck, request, action, event.event, payload);
         }
     } catch {
         deck.lastResult = 'Action failed. Check outputs.';

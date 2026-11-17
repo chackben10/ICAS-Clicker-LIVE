@@ -162,10 +162,13 @@ def test_each_web_button_dispatches_without_javascript_errors(page, safe_web_bas
             errors.append(str(error))
         page.on("pageerror", on_page_error)
         try:
-            page.goto(f"{safe_web_base_url}/{page_path}", wait_until="networkidle")
+            # Status polling intentionally keeps these pages network-active.
+            # Wait for scripts to load and the control itself instead of idle.
+            response = page.goto(f"{safe_web_base_url}/{page_path}", wait_until="load")
+            assert response is not None and response.ok
             control = page.locator(f'[data-testid="{test_id}"]')
-            if control.count():
-                control.first.dispatch_event("click")
+            control.first.wait_for(state="attached")
+            control.first.dispatch_event("click")
             page.wait_for_timeout(20)
             assert not errors, f"{page_path} {test_id}: {errors}"
         finally:

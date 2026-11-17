@@ -24,9 +24,9 @@ def profile_bytes() -> bytes:
         return {
             'ActionID': str(uuid5(UUID(PROFILE_ID), f'{controller}-{index}')),
             'Name': 'Production Hub', 'UUID': f'{PLUGIN_ID}.slot',
-            'Plugin': {'Name': 'Production Hub', 'UUID': PLUGIN_ID, 'Version': '1.0.0.0'},
+            'Plugin': {'Name': 'Production Hub', 'UUID': PLUGIN_ID, 'Version': '1.1.0.0'},
             'Settings': {'slot': index}, 'State': 0,
-            'States': [{'Title': 'Production Hub', 'ShowTitle': True,
+            'States': [{'Title': '', 'ShowTitle': controller == 'Encoder',
                         'FontSize': 12, 'TitleAlignment': 'middle'}],
         }
 
@@ -34,8 +34,9 @@ def profile_bytes() -> bytes:
         {'Type': 'Keypad', 'Actions': {f'{i % 9},{i // 9}': action(i, 'Keypad') for i in range(36)}},
         {'Type': 'Encoder', 'Actions': {f'{i},0': action(i, 'Encoder') for i in range(6)}},
     ]}
-    manifest = {'Name': 'Production Hub + XL', 'Version': '2.0',
-                'Pages': {'Current': PAGE_ID, 'Default': PAGE_ID, 'Pages': []}}
+    manifest = {'Name': 'Production Hub + XL', 'Version': '3.0',
+                'Device': {'Model': '20GBX9901'},
+                'Pages': {'Current': PAGE_ID, 'Default': PAGE_ID, 'Pages': [PAGE_ID]}}
     buffer = BytesIO()
     with ZipFile(buffer, 'w', ZIP_DEFLATED) as archive:
         root = f'{PROFILE_ID}.sdProfile'
