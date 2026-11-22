@@ -160,6 +160,8 @@
         "testing/tests/unit/test_video_phase1.py::VideoPhaseOneTests::test_recording_controls_enable_once_video_services_start",
         "testing/tests/unit/test_video_phase1.py::VideoPhaseOneTests::test_diagnostic_recorder_is_shown_only_in_production_hub_dev",
         "testing/tests/unit/test_video_phase1.py::VideoPhaseOneTests::test_recording_unavailable_notice_appears_only_after_a_failed_start",
+        "testing/tests/unit/test_video_phase1.py::test_recorded_frames_are_stamped_by_arrival_time",
+        "testing/tests/unit/test_video_phase1.py::test_a_slow_source_records_at_real_speed",
         "testing/tests/unit/test_camera_tracking_phase2.py::CameraTrackingPhaseTwoTests::test_tracking_settings_use_the_owner_released_when_page_hides",
         "testing/tests/unit/test_camera_tracking_phase2.py::CameraTrackingPhaseTwoTests::test_live_runner_quits_stable_development_bundle_gracefully",
         "testing/tests/unit/test_install_dev_app.py::test_launcher_bundle_runs_this_checkout_and_guards_the_live_app",

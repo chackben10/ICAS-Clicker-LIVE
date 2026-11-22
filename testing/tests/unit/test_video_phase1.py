@@ -327,3 +327,52 @@ def test_a_shared_capture_card_keeps_its_own_format() -> None:
     from production_hub.core.config.models import VideoConfig
 
     assert VideoConfig().match_device_capture_format is True
+
+
+def test_recorded_frames_are_stamped_by_arrival_time() -> None:
+    from production_hub.video.recording import _frame_slot
+
+    # 10 frames a second into a 30 fps recording keep their real spacing.
+    slots, next_slot = [], 0
+    for index in range(5):
+        slot = _frame_slot(index * 0.1, 30.0, next_slot)
+        slots.append(slot)
+        next_slot = slot + 1
+    assert slots == [0, 3, 6, 9, 12]
+    # A source faster than the recording drops frames instead of running ahead.
+    assert _frame_slot(0.01, 30.0, 1) == 1
+    assert _frame_slot(0.01, 30.0, 2) is None
+    # A late frame still lands after the last one written.
+    assert _frame_slot(0.0, 30.0, 4) is None and _frame_slot(0.12, 30.0, 4) == 4
+
+
+def test_a_slow_source_records_at_real_speed() -> None:
+    import shutil
+    import subprocess
+
+    import pytest
+
+    ffprobe = shutil.which("ffprobe") or ("/opt/homebrew/bin/ffprobe" if Path("/opt/homebrew/bin/ffprobe").exists() else None)
+    if ffprobe is None:
+        pytest.skip("ffprobe is needed to read the recorded duration")
+    with TemporaryDirectory() as directory:
+        broker = LatestFrameBroker()
+        recorder = DiagnosticRecorder(broker, Path(directory), frame_rate=30)
+        recorder.initialize_qt()
+        session = recorder.start((VideoSourceKey.AUDIENCE,))
+        started = time.monotonic()
+        for index in range(16):
+            broker.publish(VideoSourceKey.AUDIENCE, image(f"#{index + 1:02x}3050"), frame_rate=10)
+            deadline = time.monotonic() + 0.1
+            while time.monotonic() < deadline:
+                APP.processEvents()
+                time.sleep(0.005)
+        wall = time.monotonic() - started
+        recorder.stop(wait=True)
+        duration = float(subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+             str(session / "audience.mp4")],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip())
+        # Index-based stamps made this 16/30 = 0.53 s long.
+        assert duration > 0.75 * (wall - 0.1)

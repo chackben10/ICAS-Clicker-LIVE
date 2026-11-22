@@ -33,6 +33,23 @@ def qt_recording_available() -> bool:
     return QCoreApplication.instance() is not None
 
 
+def _frame_slot(elapsed: float, frame_rate: float, next_slot: int) -> int | None:
+    """The output frame a source frame arriving ``elapsed`` s in belongs to.
+
+    Frames are stamped by when they arrived, not by how many came before:
+    Production Hub delivered 13.6 PTZ and 10 Audience frames a second to a
+    30 fps recording, and index-based stamps played it back 2.2-3x too fast,
+    so every camera move looked faster and jerkier than it was (live
+    2026-11-22). A gap stays a gap. None means the source is ahead of the
+    recording rate, and the frame is dropped.
+    """
+
+    target = round(max(0.0, elapsed) * frame_rate)
+    if target < next_slot - 1:
+        return None
+    return max(target, next_slot)
+
+
 class _RecorderSignalBridge(QObject):
     frame_ready = Signal(int, object, QImage)
 
@@ -57,7 +74,10 @@ class _QtSourceRecorder(QObject):
         self._on_error_callback = on_error
         self._on_stopped_callback = on_stopped
         self._pending: QImage | None = None
+        self._pending_at = 0.0
+        self._started_at: float | None = None
         self._frame_index = 0
+        self._clock = time.monotonic
         self._stopping = False
         self._reported_stopped = False
 
@@ -87,6 +107,7 @@ class _QtSourceRecorder(QObject):
         if self._stopping:
             return
         self._pending = QImage(image)
+        self._pending_at = self._clock()
         self._try_send()
 
     @Slot()
@@ -96,15 +117,21 @@ class _QtSourceRecorder(QObject):
         if self.recorder.recorderState() != QMediaRecorder.RecorderState.RecordingState:
             return
         image = self._pending
+        if self._started_at is None:
+            self._started_at = self._pending_at
+        slot = _frame_slot(self._pending_at - self._started_at, self.frame_rate, self._frame_index)
+        if slot is None:
+            self._pending = None
+            return
         frame = QVideoFrame(image)
-        start_time = int(self._frame_index * 1_000_000 / self.frame_rate)
-        end_time = int((self._frame_index + 1) * 1_000_000 / self.frame_rate)
+        start_time = int(slot * 1_000_000 / self.frame_rate)
+        end_time = int((slot + 1) * 1_000_000 / self.frame_rate)
         frame.setStartTime(start_time)
         frame.setEndTime(end_time)
         if self.video_input.sendVideoFrame(frame):
             if self._pending is image:
                 self._pending = None
-            self._frame_index += 1
+            self._frame_index = slot + 1
 
     def stop(self) -> None:
         if self._stopping:
