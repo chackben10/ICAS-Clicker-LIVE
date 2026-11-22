@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import threading
 from pathlib import Path
 from collections.abc import Callable
@@ -154,6 +156,25 @@ class VideoService:
         else:
             self._preview_activity_owners.pop(selected_owner, None)
         self._update_output_activity()
+
+    def set_publish_rate(self, source: VideoSourceKey, fps: float | None) -> None:
+        """Pass frames on faster for a while; None restores preview_fps.
+
+        Sources gate frames to `preview_fps`. With a 30 fps camera and the
+        default 12, the minimum 83 ms gap lets only every third frame
+        through -- 10 frames/s -- which capped Dev's 12/s pursuit analysis
+        at ~8/s live.
+        """
+
+        pipeline = self._sources.get(source)
+        if pipeline is None:
+            return
+        rate = float(self.config.preview_fps if fps is None else fps)
+        rate = max(1.0, min(30.0, rate))
+        if isinstance(pipeline, NDIVideoSource):
+            pipeline.settings = replace(pipeline.settings, publish_fps=rate)
+        elif hasattr(pipeline, "publish_fps"):
+            pipeline.publish_fps = rate
 
     def set_tracking_activity(self, active: bool, *, owner: str = "ui") -> None:
         """Grant runtime analysis activity without granting any PTZ motion authority."""

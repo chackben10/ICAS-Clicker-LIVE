@@ -9,14 +9,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from production_hub.core.config.models import CameraTrackingConfig
+from production_hub.core.config.models import CameraTrackingConfig, PtzAutomationConfig
+from production_hub.integrations.panasonic_awp import speed_model
+from production_hub.tracking.frame_alignment import PtzFrameAlignment
 from production_hub.tracking.framing import (
-    _region_contains,
     FramingDecision,
     FramingEngine,
     FramingState,
 )
 from production_hub.tracking.models import (
+    body_box,
     NormalizedRect,
     SubjectReferenceTarget,
     TrackedSubject,
@@ -29,7 +31,6 @@ from production_hub.tracking.ptz_geometry import (
 )
 from production_hub.tracking.target_lock import SubjectTargetLock
 from production_hub.tracking.velocity_controller import (
-    LOSS_COAST_SECONDS,
     PtzVelocityCommand,
     SmoothPtzVelocityController,
 )
@@ -125,6 +126,7 @@ class PtzAutomationService:
         self._last_command = 0.0
         self._last_recommended: PtzMotorPose | None = None
         self._group_zoom_in_since: float | None = None
+        self._group_tightening_at = -1e9
         self._subject_lock = SubjectTargetLock(
             maximum_match_distance=config.automation.subject_lock_maximum_match_distance,
             maximum_locked_subjects=config.automation.maximum_locked_subjects,
@@ -133,20 +135,23 @@ class PtzAutomationService:
             hold_seconds=config.automation.subject_lock_hold_seconds,
         )
         self._velocity = SmoothPtzVelocityController()
-        self._walker = _WalkerVelocity()
-        self._following_single_subject = False
-        self._front_of_stage = False
+        self._frame_alignment = PtzFrameAlignment()
+        self._stature = _StatureMemory()
+        self._legs = _LegsVisibility()
         # The improved tracking. Off by default for callers that construct the
         # service directly (tests, tools); the application follows the saved
         # `improved_tracking_enabled` setting instead (follow_tracking_setting).
         self.motion_easing_enabled = False
         self.tracking_refinements_enabled = False
-        self.safe_zone_tracking_enabled = False
         self.follow_tracking_setting = False
         self._last_velocity_command = PtzVelocityCommand()
+        self._last_podium_framing = False
         self._last_velocity_sent = 0.0
         self._consecutive_cycle_errors = 0
         self._last_tracking_source = ""
+        # Dev's variable PTZ analysis rate: fast while anything is moving.
+        self._analysis_rate: float | None = None
+        self._fast_analysis_until = 0.0
         self._handoff_motor_pose: PtzMotorPose | None = None
         self._handoff_mapped_pose: PtzMotorPose | None = None
         self._handoff_origin_pose: PtzMotorPose | None = None
@@ -209,7 +214,6 @@ class PtzAutomationService:
             changed = enabled != self.tracking_refinements_enabled
             self.motion_easing_enabled = enabled
             self.tracking_refinements_enabled = enabled
-            self.safe_zone_tracking_enabled = enabled
         tracking = getattr(self.video, "tracking", None)
         if tracking is not None:
             tracking.validated_boxes_enabled = enabled
@@ -506,9 +510,7 @@ class PtzAutomationService:
             self._subject_lock.reset()
             self._group_zoom_in_since = None
             self._velocity.reset()
-            self._walker.clear()
-            self._following_single_subject = False
-            self._front_of_stage = False
+            self._frame_alignment.reset()
             self._last_velocity_command = PtzVelocityCommand()
             self._last_velocity_sent = 0.0
             self._last_tracking_source = ""
@@ -556,6 +558,7 @@ class PtzAutomationService:
             self._snapshot.message = str(reason)
         if was_armed:
             self._stop_continuous_motion()
+        self._set_ptz_analysis_rate(None)
         self.video.set_tracking_activity(False, owner=self.ACTIVITY_OWNER)
         self.video.set_calibration_activity(False, owner=self.ACTIVITY_OWNER)
         if was_armed:
@@ -659,26 +662,14 @@ class PtzAutomationService:
             return self._arm_blocker()
         return ""
 
-    def decision_rate(self) -> float:
-        """Tracking decisions per second.
-
-        Dev: one decision per detection. Deciding faster than the detector
-        reports repeats the same observation; deciding slower leaves fresh
-        detections waiting (at 4 per second, up to 0.25 s of the ~0.6 s from
-        a person moving to the camera responding). So the operator's Analysis
-        rate setting drives the whole loop.
-        """
-
-        rate = float(self.config.automation.decision_fps)
-        if self.tracking_refinements_enabled:
-            rate = max(rate, min(8.0, float(self.config.analysis_fps)))
-        return rate
-
     def _run(self) -> None:
         while not self._stop.is_set():
             with self._lock:
                 active = self._armed or bool(self._shadow_owners)
-                rate = self.decision_rate()
+                rate = max(
+                    float(self.config.automation.decision_fps),
+                    self._analysis_rate or 0.0,
+                )
             if not active:
                 self._wake.wait(timeout=1.0)
                 self._wake.clear()
@@ -728,6 +719,15 @@ class PtzAutomationService:
             return
         audience_snapshot = self.video.tracking.snapshot(VideoSourceKey.AUDIENCE)
         ptz_snapshot = self.video.tracking.snapshot(VideoSourceKey.PTZ)
+        if armed and actual is not None and self.tracking_refinements_enabled:
+            ptz_snapshot = self._frame_alignment.align(ptz_snapshot, geometry, actual, now)
+            if _BODY_BOXES_BEFORE_LOCK:
+                # Identity on narrow, shoulder-wide body boxes (steadier
+                # heights, no arms bridging neighbours), always head to
+                # feet: a lock that learned a preacher's height cut at the
+                # lectern rejected them, twice as tall, on the floor (virtual
+                # 10-25 P: held still for 24 s with them in view) ...
+                ptz_snapshot = _with_body_boxes(ptz_snapshot, podium=False, full_width=False)
         relocalization = self.video.relocalization.snapshot()
         subject_targets_locked = False
         all_locked_targets_in_ptz = False
@@ -737,7 +737,9 @@ class PtzAutomationService:
         locked_audience_matches = 0
         locked_audience_coasts = 0
         locked_held = 0
-        confirmed_wide_target = False
+        verified_audience_matches = 0
+        lock_crossing = False
+        legs_hidden: bool | None = None
         if armed and config.automation.mode == "subject" and actual is not None:
             with self._lock:
                 if (
@@ -745,6 +747,7 @@ class PtzAutomationService:
                     or authority_generation != self._authority_generation
                 ):
                     return
+                self._subject_lock.strict_identity = self.tracking_refinements_enabled
                 locked = self._subject_lock.update(
                     ptz_snapshot,
                     audience_snapshot,
@@ -756,6 +759,25 @@ class PtzAutomationService:
                 )
             audience_snapshot = locked.audience
             ptz_snapshot = locked.ptz
+            if self.tracking_refinements_enabled and _BODY_BOXES_BEFORE_LOCK:
+                # ... framing on boxes as wide as the full box: side room
+                # includes the arms.
+                ptz_snapshot = _widened_to_extent(ptz_snapshot)
+                legs_hidden = self._legs.update(ptz_snapshot, now)
+                podium = self._last_podium_framing if legs_hidden is None else legs_hidden
+                ptz_snapshot = self._stature.steady(ptz_snapshot, actual.zoom, now, podium=podium)
+                if podium:
+                    # ... and only the framing stops at the lectern.
+                    ptz_snapshot = _cut_at_lectern(ptz_snapshot)
+            if self.tracking_refinements_enabled and not _BODY_BOXES_BEFORE_LOCK:
+                # Identity is decided on the detector's own boxes (what the
+                # lock's crossing checks were tuned on); framing and steering
+                # then use each person's body, the full box being the room
+                # their limbs need.
+                ptz_snapshot = _with_body_boxes(ptz_snapshot, podium=self._last_podium_framing)
+                locked_reference_targets = _body_reference_targets(
+                    locked_reference_targets, ptz_snapshot, geometry, actual,
+                )
             subject_targets_locked = locked.initialized
             locked_reference_targets = locked.reference_targets
             locked_subject_count = locked.lock_count
@@ -763,11 +785,13 @@ class PtzAutomationService:
             locked_audience_matches = locked.audience_matches
             locked_audience_coasts = locked.audience_coasts
             locked_held = locked.held_locks
+            verified_audience_matches = locked.verified_audience_matches
+            lock_crossing = locked.crossing
             all_locked_targets_in_ptz = bool(
                 locked.initialized and locked.ptz_matches == locked.lock_count
             )
         decision = self.framing.decide(
-            config.automation,
+            _dev_framing(config.automation) if self.tracking_refinements_enabled else config.automation,
             audience_snapshot,
             ptz_snapshot,
             relocalization,
@@ -778,7 +802,15 @@ class PtzAutomationService:
             subject_targets_locked=subject_targets_locked,
             locked_reference_targets=locked_reference_targets,
             two_person_portrait_enabled=self.tracking_refinements_enabled,
+            legs_hidden=legs_hidden,
         )
+        if (
+            self.tracking_refinements_enabled
+            and bool(decision.podium_framing) != self._last_podium_framing
+        ):
+            self._velocity.restart_zoom_window()
+        # Which bottom the next body boxes use (one decision late is fine).
+        self._last_podium_framing = bool(decision.podium_framing)
         handoff_guard_reason = ""
         handoff_bounds = _reference_target_union(locked_reference_targets)
         mapped_handoff: PtzMotorPose | None = None
@@ -806,7 +838,11 @@ class PtzAutomationService:
                 # trusted live observation. Relative motor deltas cancel the
                 # fixed inverse-map bias that otherwise reverses direction at
                 # the exact moment a subject crosses the PTZ image edge.
-                self._handoff_motor_pose = actual
+                self._handoff_motor_pose = (
+                    _centred_motor_pose(actual, ptz_snapshot, geometry)
+                    if self.tracking_refinements_enabled
+                    else actual
+                )
                 self._handoff_mapped_pose = mapped_handoff
             elif (
                 # Audience handoff is recovery for a PTZ image with nobody
@@ -828,26 +864,19 @@ class PtzAutomationService:
                     mapped_target=mapped_handoff,
                     current_zoom=actual.zoom,
                 )
-                if (
-                    self.tracking_refinements_enabled
-                    and locked_subject_count == 1
-                    and locked_audience_matches > 0
-                ):
-                    # The wide camera sees the locked person and the lock has
-                    # proven that identity against the PTZ: follow them
-                    # wherever the PTZ can point, however far and for however
-                    # long (the operator's rule: never lose the subject while
-                    # either camera can see them). The travel/time guard only
-                    # restarts, from here, if that confirmation is lost.
-                    self._prepare_handoff_guard(actual)
-                    guarded_pose, handoff_guard_reason = relative_pose, ""
-                    confirmed_wide_target = True
-                else:
-                    guarded_pose, handoff_guard_reason = self._guard_audience_handoff(
-                        relative_pose,
-                        actual=actual,
-                        now=now,
-                    )
+                guarded_pose, handoff_guard_reason = self._guard_audience_handoff(
+                    relative_pose,
+                    actual=actual,
+                    now=now,
+                    # Only an Audience ID the PTZ itself confirmed earns the
+                    # unbounded follow; a replacement adopted while the PTZ
+                    # was blind still faces every handoff limit.
+                    audience_fresh=bool(
+                        self.tracking_refinements_enabled
+                        and locked_audience_matches > 0
+                        and verified_audience_matches == locked_audience_matches
+                    ),
+                )
                 decision = replace(
                     decision,
                     state=(
@@ -893,11 +922,27 @@ class PtzAutomationService:
                 # observation, not from a guess, and it does not move as the
                 # camera widens, so the widening stops on its own. Tightening
                 # on an estimate stays forbidden.
+                recovery_zoom = mapped_handoff.zoom
+                if self.tracking_refinements_enabled and self._handoff_motor_pose is not None:
+                    # The person left a tight shot faster than it could follow.
+                    # Searching at that same tight zoom is what kept the live
+                    # camera blind for 10 s at a time; open to ~1.6x the field
+                    # of view it last saw them in, which also shows the feet
+                    # of someone who stepped down off the platform.
+                    try:
+                        recovery_zoom = min(
+                            recovery_zoom,
+                            geometry.zoom_for_relative_footprint(
+                                self._handoff_motor_pose.zoom, _HANDOFF_WIDENING,
+                            ),
+                        )
+                    except (AttributeError, ValueError):
+                        pass
                 decision = replace(
                     decision,
                     desired_pose=replace(
                         decision.desired_pose,
-                        zoom=min(mapped_handoff.zoom, actual.zoom),
+                        zoom=min(recovery_zoom, actual.zoom),
                     ),
                 )
             else:
@@ -980,6 +1025,13 @@ class PtzAutomationService:
                 return
 
         if decision.state != FramingState.READY or decision.desired_pose is None:
+            if (
+                self.tracking_refinements_enabled
+                and config.automation.mode == "subject"
+                and actual is not None
+                and self._coast(actual, now, authority_generation)
+            ):
+                return
             self._handle_target_loss(now, decision.reason)
             return
         self._last_target_seen = now
@@ -988,6 +1040,14 @@ class PtzAutomationService:
             decision.target_bounds,
             len(self._target_key),
             len(decision.target_ids),
+        ) or (
+            # The same locked people, found again by the PTZ after the wide
+            # camera steered: their boxes are in different spaces, and the
+            # dwell that followed stopped the camera mid-sprint (virtual
+            # 10-25 P, seed 2, 142.2 s).
+            self.tracking_refinements_enabled
+            and _lock_numbers(decision.target_ids) == _lock_numbers(self._target_key)
+            and bool(decision.target_ids)
         )
         if decision.target_ids != self._target_key and not same_target:
             self._target_key = decision.target_ids
@@ -996,7 +1056,7 @@ class PtzAutomationService:
             self._target_key = decision.target_ids
         self._last_target_bounds = decision.target_bounds
         if now - self._target_since < config.automation.target_dwell_seconds:
-            self._stop_continuous_motion()
+            self._stop_continuous_motion(now)
             with self._lock:
                 self._snapshot.state = AutomationState.ARMED_WAITING
                 self._snapshot.message = "Waiting for the target selection to stabilize"
@@ -1011,7 +1071,6 @@ class PtzAutomationService:
             )
         if actual is not None:
             if config.automation.mode == "subject":
-                self._following_single_subject = locked_subject_count == 1
                 self._send_continuous_command(
                     actual,
                     decision.desired_pose,
@@ -1026,27 +1085,31 @@ class PtzAutomationService:
                         # subject: steer on the union that includes the people
                         # who are off the edge rather than dropping to
                         # motor-space recovery. While the frame is still too
-                        # tight to hold them all, steer on the people actually
-                        # in shot so widening -- not panning -- does the work.
+                        # tight to hold them all, the release path steers on
+                        # the people actually in shot. In Dev that chased
+                        # whoever was visible: two people splitting to
+                        # opposite walls whipped the camera 3,000 units each
+                        # way. Dev steers on the whole group and widens.
                         else _subject_union(ptz_snapshot)
-                        if partial_group_visible and decision.widen_before_recentering
+                        if partial_group_visible
+                        and decision.widen_before_recentering
+                        and not self.tracking_refinements_enabled
                         else decision.live_subject_bounds
                         if partial_group_visible
                         else None
                     ),
                     authority_generation=authority_generation,
                     group_tracking=locked_subject_count > 1,
-                    confirmed_wide_target=confirmed_wide_target,
-                    front_of_stage=self._update_front_of_stage(
-                        locked_subject_count, audience_snapshot, relocalization,
+                    observed_at=(
+                        ptz_snapshot.frame_captured_monotonic
+                        or ptz_snapshot.last_analysis_monotonic
+                        or None
                     ),
-                    feedforward=(
-                        _walker_motor_rates(geometry, actual, self._walker.update(locked_reference_targets, now))
-                        if locked_subject_count == 1 and all_locked_targets_in_ptz
-                        else _walker_motor_rates(geometry, actual, self._walker.coast(now))
-                        if locked_subject_count == 1
-                        else self._walker.clear()
+                    live_extent=(
+                        _extent_union(ptz_snapshot) if all_locked_targets_in_ptz else None
                     ),
+                    hold_still=lock_crossing and not all_locked_targets_in_ptz,
+                    live_torso=_torso_span(ptz_snapshot) if all_locked_targets_in_ptz else None,
                 )
             else:
                 self._send_bounded_command(
@@ -1066,11 +1129,19 @@ class PtzAutomationService:
         Wait for two seconds of consistent tightening requests, then follow
         the live target without repeatedly delaying each motor increment.
         Widening requests always pass through immediately.
+
+        One member's detection blinking reads as a hold for a frame; that
+        restarted the wait every second or two, and a regathered pair stood
+        at a fifth of the frame for 20 s (virtual 11-01 R, 142-164 s). Only
+        a widening request, or half a second without a tightening one, does.
         """
 
-        if desired.zoom <= actual.zoom + self.config.automation.zoom_deadband_units:
-            self._group_zoom_in_since = None
+        deadband = self.config.automation.zoom_deadband_units
+        if desired.zoom <= actual.zoom + deadband:
+            if desired.zoom < actual.zoom - deadband or now - self._group_tightening_at > 0.5:
+                self._group_zoom_in_since = None
             return desired
+        self._group_tightening_at = now
         if self._group_zoom_in_since is None:
             self._group_zoom_in_since = now
         if now - self._group_zoom_in_since < 2.0:
@@ -1105,6 +1176,7 @@ class PtzAutomationService:
         *,
         actual: PtzMotorPose,
         now: float,
+        audience_fresh: bool = False,
     ) -> tuple[PtzMotorPose | None, str]:
         """Bound wide-camera recovery and reject unverified reversals.
 
@@ -1122,6 +1194,21 @@ class PtzAutomationService:
             self._handoff_origin_pose = origin
         if self._handoff_started_at <= 0.0:
             self._handoff_started_at = now
+        if audience_fresh:
+            # The wide camera is matching the locked person right now, not
+            # coasting on an old estimate. Follow them -- including when they
+            # turn back or walk further than the first edge search allowed --
+            # and let the safety limits count from the last fresh match. A
+            # stale or coasting estimate still meets every limit below.
+            self._handoff_started_at = now
+            self._handoff_origin_pose = actual
+            pan_direction = _direction(desired.pan - actual.pan, limits.audience_handoff_reversal_deadband_units)
+            tilt_direction = _direction(desired.tilt - actual.tilt, limits.audience_handoff_reversal_deadband_units)
+            if pan_direction:
+                self._handoff_pan_direction = pan_direction
+            if tilt_direction:
+                self._handoff_tilt_direction = tilt_direction
+            return PtzMotorPose(desired.pan, desired.tilt, actual.zoom), ""
         if now - self._handoff_started_at > limits.audience_handoff_max_seconds:
             return None, "Holding camera; Audience handoff reached its safe time limit"
 
@@ -1212,19 +1299,38 @@ class PtzAutomationService:
             actual.zoom,
         )
 
+    def _coast(self, actual: PtzMotorPose, now: float, authority_generation: int) -> bool:
+        """Dev: keep turning after a sprinter who just left the shot.
+
+        Holding where they left meant stopping a frame-width behind someone
+        still running, with only the wide camera's identity to get them back.
+        False when there is nothing to coast on; the loss is then handled
+        as before.
+        """
+
+        with self._lock:
+            if not self._armed or authority_generation != self._authority_generation:
+                return False
+            frame_spans = None
+            if self._geometry is not None:
+                try:
+                    frame_spans = self._geometry.image_axis_motor_units(actual)
+                except (ValueError, AttributeError):
+                    pass
+            command = self._velocity.coast(
+                actual=actual, config=self.config.automation, now=now, frame_spans=frame_spans,
+            )
+            if command is None:
+                return False
+            self._snapshot.state = AutomationState.ARMED_TRACKING
+            self._snapshot.message = "Following the locked subject out of the shot"
+        self._send_velocity_command(command, now, authority_generation, motion_active=True)
+        return True
+
     def _handle_target_loss(self, now: float, reason: str) -> None:
         elapsed = now - self._last_target_seen
         limits = self.config.automation
-        if (
-            self.config.automation.mode == "subject"
-            and self._following_single_subject
-            and self.tracking_refinements_enabled
-            and self.safe_zone_tracking_enabled
-            and elapsed < LOSS_COAST_SECONDS
-        ):
-            self._coast_continuous_motion(now)
-        else:
-            self._stop_continuous_motion()
+        self._stop_continuous_motion(now)
         # A locked subject remains the operator's target through a detector
         # dropout. Never disarm and never adopt a different person simply
         # because the subject crossed the PTZ edge or left the stage polygon.
@@ -1310,33 +1416,6 @@ class PtzAutomationService:
         self._last_recommended = selected
         return selected
 
-    def _update_front_of_stage(self, lock_count: int, audience, relocalization) -> bool:
-        """Is the one locked person down in front of the stage (off the deck)?
-
-        Judged from the wide camera's own sighting of them: the lock's
-        reference box is mostly the PTZ box mapped through a calibration that
-        inflates telephoto boxes, which puts the feet too low. Holds its last
-        answer between sightings.
-        """
-
-        if lock_count != 1:
-            self._front_of_stage = False
-            return False
-        subjects = tuple(getattr(audience, "subjects", ()) or ())
-        if len(subjects) != 1:
-            return self._front_of_stage
-        try:
-            bounds = transform_live_rect_to_reference(
-                subjects[0].bounds,
-                relocalization.live_to_reference,
-                relocalization.live_size,
-                relocalization.reference_size,
-            )
-        except (ValueError, AttributeError, TypeError):
-            return self._front_of_stage
-        self._front_of_stage = _feet_in_front_of_stage(self.config.scene_regions, bounds)
-        return self._front_of_stage
-
     def _send_continuous_command(
         self,
         actual: PtzMotorPose,
@@ -1346,9 +1425,10 @@ class PtzAutomationService:
         live_bounds: NormalizedRect | None,
         authority_generation: int,
         group_tracking: bool = False,
-        feedforward: tuple[float, float] | None = None,
-        confirmed_wide_target: bool = False,
-        front_of_stage: bool = False,
+        observed_at: float | None = None,
+        live_extent: NormalizedRect | None = None,
+        hold_still: bool = False,
+        live_torso: tuple[float, float] | None = None,
     ) -> None:
         with self._lock:
             if (
@@ -1356,6 +1436,17 @@ class PtzAutomationService:
                 or authority_generation != self._authority_generation
             ):
                 return
+            image_motion_scale = None
+            frame_spans = None
+            if self.tracking_refinements_enabled and self._geometry is not None:
+                try:
+                    pan_span, tilt_span = self._geometry.image_axis_motor_units(actual)
+                    frame_spans = (pan_span, tilt_span)
+                    if not group_tracking:
+                        image_motion_scale = (min(1.0, max(.10, pan_span/1600.0)),
+                                              min(1.0, max(.10, tilt_span/900.0)))
+                except (ValueError, AttributeError):
+                    pass
             command = self._velocity.update(
                 actual=actual,
                 desired=desired,
@@ -1365,16 +1456,25 @@ class PtzAutomationService:
                 group_tracking=group_tracking,
                 ease_motion=self.motion_easing_enabled,
                 responsive_tracking=self.tracking_refinements_enabled,
-                safe_zone_control=self.safe_zone_tracking_enabled,
-                feedforward_pan_units=None if feedforward is None else feedforward[0],
-                feedforward_tilt_units=None if feedforward is None else feedforward[1],
-                confirmed_wide_target=confirmed_wide_target,
-                front_of_stage=front_of_stage,
+                image_motion_scale=image_motion_scale,
+                frame_spans=frame_spans,
+                observed_at=observed_at,
+                live_extent=live_extent,
+                hold_still=hold_still,
+                live_torso=live_torso,
             )
+            motion_active = self._velocity.motion_active
+        self._send_velocity_command(command, now, authority_generation, motion_active=motion_active)
+
+    def _send_velocity_command(
+        self, command: PtzVelocityCommand, now: float, authority_generation: int, *, motion_active: bool,
+    ) -> None:
+        with self._lock:
             previous = self._last_velocity_command
             refresh = self.config.automation.continuous_command_refresh_seconds
             refresh_due = command.moving and now - self._last_velocity_sent >= refresh
             should_send = command != previous or refresh_due
+        self._update_analysis_rate(now, motion_active)
         if not should_send:
             return
 
@@ -1425,42 +1525,50 @@ class PtzAutomationService:
             zoom_speed=command.zoom,
         )
 
-    def _coast_continuous_motion(self, now: float) -> None:
-        """Ease a single subject's pursuit down through a brief detection gap."""
+    def _update_analysis_rate(self, now: float, active: bool) -> None:
+        """Dev: analyse the PTZ at 12/s while anything moves, else as configured.
 
-        with self._lock:
-            if not self._armed or not self._last_velocity_command.moving:
-                return
-            authority_generation = self._authority_generation
-            previous = self._last_velocity_command
-            command = self._velocity.coast_through_loss(now)
-        if command == previous:
+        ProPresenter shares this Mac and has priority, so the fast rate is
+        held only while it buys something: the subject or camera moving, the
+        subject off centre, a widening escape or a reacquisition. 1.5 s of
+        calm returns to the configured rate (4/s by default).
+        """
+
+        if not (self.tracking_refinements_enabled and self._armed):
             return
-        if not command.moving:
-            self._stop_continuous_motion()
+        if active:
+            self._fast_analysis_until = now + _FAST_ANALYSIS_HOLD_SECONDS
+        rate = (
+            _FAST_ANALYSIS_FPS
+            if now < self._fast_analysis_until
+            else float(self.config.analysis_fps)
+        )
+        self._set_ptz_analysis_rate(rate)
+
+    def _set_ptz_analysis_rate(self, rate: float | None) -> None:
+        if rate == self._analysis_rate:
             return
+        self._analysis_rate = rate
+        setter = getattr(self.video.tracking, "set_analysis_rate", None)
+        if setter is not None:
+            setter(VideoSourceKey.PTZ, rate)
+        # Frames must arrive faster than they are analysed, or the fast rate
+        # is starved by the source's own preview gate.
+        publish = getattr(self.video, "set_publish_rate", None)
+        if publish is not None:
+            fast = rate is not None and rate > float(self.config.analysis_fps)
+            publish(VideoSourceKey.PTZ, _FAST_PUBLISH_FPS if fast else None)
+        if rate is not None:
+            # Wake the decision loop so it adopts the new rate immediately.
+            self._wake.set()
 
-        async def send() -> None:
-            if (command.pan, command.tilt) != (previous.pan, previous.tilt):
-                if not await self.panasonic.pan_tilt(command.pan, command.tilt):
-                    raise RuntimeError("Panasonic rejected the tracking pan/tilt speed.")
-            if previous.zoom != 50:
-                await self.panasonic.stop_zoom()
-
-        asyncio.run(send())
-        with self._lock:
-            self._last_velocity_command = command
-            if not self._armed or authority_generation != self._authority_generation:
-                revoked = True
-            else:
-                revoked = False
-                self._last_velocity_sent = now
-                self._last_command = now
-                self._snapshot.commanded_pose = None
-        if revoked:
-            self._stop_continuous_motion()
-
-    def _stop_continuous_motion(self) -> None:
+    def _stop_continuous_motion(self, now: float | None = None) -> None:
+        # Holding still while armed means waiting to (re)acquire someone:
+        # keep looking at the fast rate. On the cycle's own clock: stamped
+        # with the wall clock, a simulated run (whose clock runs ahead) lost
+        # the hold by however far it had pulled ahead, so virtual results
+        # depended on how busy the machine was.
+        self._update_analysis_rate(time.monotonic() if now is None else now, True)
         with self._lock:
             previous = self._last_velocity_command
             self._velocity.halt()
@@ -1662,121 +1770,6 @@ class PtzAutomationService:
             callback(event, message, **metadata)
 
 
-class _WalkerVelocity:
-    """Walking speed of the one locked person from raw observations.
-
-    The identity lock smooths its own velocity heavily (right for matching
-    identities), which costs about a second before a walker registers. Motion
-    control differences the lock's latest raw observations instead, lightly
-    smoothed, so the camera starts moving with the walker. Horizontal speed
-    uses the observation's centre and vertical speed the head (top edge); the
-    controller only follows the vertical part while the person is also
-    walking, which separates stepping off the stage from bending down.
-    """
-
-    SMOOTHING = 0.6
-    # A detection dropout (turning away, a gesture) is not a stop: keep the
-    # pace and let it fade over this long instead of dropping it to zero.
-    COAST_SECONDS = 0.8
-
-    def __init__(self) -> None:
-        self.clear()
-
-    def clear(self) -> None:
-        self._last: tuple[float, float, float, float] | None = None
-        self.velocity = (0.0, 0.0)
-        self._coasted_at: float | None = None
-
-    def coast(self, now: float) -> tuple[float, float] | None:
-        if self._last is None:
-            return None
-        since = now - (self._coasted_at if self._coasted_at is not None else self._last[0])
-        fade = math.exp(-max(0.0, since) / self.COAST_SECONDS)
-        self.velocity = (self.velocity[0] * fade, self.velocity[1] * fade)
-        self._coasted_at = now
-        return self.velocity
-
-    def update(self, targets, now: float | None = None) -> tuple[float, float] | None:
-        self._coasted_at = None
-        if not targets or len(targets) != 1:
-            self.clear()
-            return None
-        target = targets[0]
-        observed_x = getattr(target, "observed_x", None)
-        observed_top = getattr(target, "observed_top", None)
-        observed_bottom = getattr(target, "observed_bottom", None)
-        seen = float(getattr(target, "observed_at", 0.0) or 0.0)
-        if observed_x is None:
-            return (float(getattr(target, "velocity_x", 0.0) or 0.0), 0.0)
-        vertical = observed_top is not None and observed_bottom is not None
-        top = observed_top if vertical else 0.0
-        bottom = observed_bottom if vertical else 0.0
-        if self._last is not None and seen > self._last[0]:
-            elapsed = seen - self._last[0]
-            if elapsed <= 1.0:
-                vx = max(-0.25, min(0.25, (observed_x - self._last[1]) / elapsed))
-                vy = 0.0
-                if vertical:
-                    vy = max(-0.25, min(0.25, (top - self._last[2]) / elapsed))
-                # SMOOTHING is per 0.25 s observation; keep its time constant
-                # at faster analysis rates.
-                weight = 1.0 - (1.0 - self.SMOOTHING) ** (min(elapsed, 1.0) / 0.25)
-                self.velocity = (
-                    self.velocity[0] + (vx - self.velocity[0]) * weight,
-                    self.velocity[1] + (vy - self.velocity[1]) * weight,
-                )
-            else:
-                self.velocity = (0.0, 0.0)
-        if self._last is None or seen > self._last[0]:
-            self._last = (seen, observed_x, top, bottom)
-        return self.velocity
-
-
-def _feet_in_front_of_stage(regions, bounds) -> bool:
-    """Feet in a Front of Stage region and not on a Stage one (the deck)."""
-
-    feet_x, feet_y = bounds.center[0], bounds.y + bounds.height
-
-    def standing_in(kind: str) -> bool:
-        return any(
-            region.enabled
-            and region.source == "audience"
-            and region.kind == kind
-            and len(region.points) >= 3
-            and _region_contains(region, feet_x, feet_y)
-            for region in regions or ()
-        )
-
-    return standing_in("front_stage") and not standing_in("stage")
-
-
-def _walker_motor_rates(
-    geometry, actual: PtzMotorPose, velocity: tuple[float, float] | None,
-) -> tuple[float, float] | None:
-    """Pan and tilt motor units/s that would keep pace with the locked walker.
-
-    The walker's speed is measured across the calibrated reference image; the
-    calibration's pose-to-centre gradients at this pose turn it into motor
-    units. Both are measured quantities (unlike the telephoto field of view,
-    which the calibration only extrapolates).
-    """
-
-    if velocity is None:
-        return None
-    try:
-        here = geometry.reference_polygon_for_pose(actual)
-        panned = geometry.reference_polygon_for_pose(replace(actual, pan=actual.pan + 200))
-        tilted = geometry.reference_polygon_for_pose(replace(actual, tilt=actual.tilt + 200))
-    except (ValueError, AttributeError):
-        return None
-    count = len(here)
-    per_pan = (sum(x for x, _ in panned) - sum(x for x, _ in here)) / count / 200.0
-    per_tilt = (sum(y for _, y in tilted) - sum(y for _, y in here)) / count / 200.0
-    pan = velocity[0] / per_pan if abs(per_pan) > 1e-7 else 0.0
-    tilt = velocity[1] / per_tilt if abs(per_tilt) > 1e-7 else 0.0
-    return pan, tilt
-
-
 def _bounded_delta(delta: int, deadband: int, maximum: int) -> int:
     if abs(delta) <= deadband:
         return 0
@@ -1795,6 +1788,12 @@ def _pose_is_settled(actual: PtzMotorPose, commanded: PtzMotorPose, limits) -> b
     )
 
 
+def _lock_numbers(target_ids: tuple[str, ...]) -> set[str]:
+    """'ptz:1' and 'locked:1' are both lock 1."""
+
+    return {item.split(":", 1)[-1] for item in target_ids}
+
+
 def _target_is_continuous(
     previous: NormalizedRect | None,
     current: NormalizedRect | None,
@@ -1809,6 +1808,302 @@ def _target_is_continuous(
     )
 
 
+def _centred_motor_pose(
+    actual: PtzMotorPose,
+    ptz_snapshot: TrackingSnapshot,
+    geometry: PtzGeometryModel,
+) -> PtzMotorPose:
+    """The motor pose that would put the locked people at image centre.
+
+    The handoff anchor pairs this pose with the Audience-mapped pose for the
+    same people, and recovery moves by the difference. The live anchor is
+    refreshed until the last frame the PTZ sees them -- typically with them
+    at the very edge -- so using the raw pose biased recovery by up to half a
+    frame, short of a walker in one direction.
+    """
+
+    bounds = _subject_union(ptz_snapshot)
+    if bounds is None:
+        return actual
+    try:
+        pan_span, tilt_span = geometry.image_axis_motor_units(actual)
+    except (AttributeError, ValueError):
+        return actual
+    center_x, center_y = bounds.center
+    # Aiming left raises Panasonic pan; aiming down raises tilt.
+    return PtzMotorPose(
+        round(actual.pan - (center_x - 0.5) * pan_span),
+        round(actual.tilt + (center_y - 0.48) * tilt_span),
+        actual.zoom,
+    )
+
+
+# Dev's variable analysis rate (see _update_analysis_rate).
+_FAST_ANALYSIS_FPS = 12.0
+_FAST_ANALYSIS_HOLD_SECONDS = 1.5
+# Source pass-through while analysing fast: a 30 fps camera then passes
+# every other frame (15/s), enough for 12 analyses a second.
+_FAST_PUBLISH_FPS = 20.0
+
+# Field-of-view multiple the PTZ opens to when a locked person leaves the shot.
+_HANDOFF_WIDENING = 1.6
+_BODY_BOXES_BEFORE_LOCK = True
+
+
+def _dev_framing(automation: PtzAutomationConfig) -> PtzAutomationConfig:
+    """Dev's single-subject composition: about 7% more margin each way.
+
+    Live 2026-10-18 the profile's 74-88% occupancy (84% at the podium) kept
+    the zoom pinned at its telephoto limit on a lectern-hidden upper body:
+    the head sat on the top edge and one step aside left the frame. The
+    shared profile and the release path keep the tuned values.
+    """
+
+    return replace(
+        automation,
+        subject_minimum_occupancy=min(automation.subject_minimum_occupancy, _DEV_SUBJECT_MINIMUM),
+        subject_maximum_occupancy=min(automation.subject_maximum_occupancy, _DEV_SUBJECT_MAXIMUM),
+        podium_subject_frame_height=min(automation.podium_subject_frame_height, _DEV_PODIUM_HEIGHT),
+        off_podium_subject_frame_height=min(
+            automation.off_podium_subject_frame_height, _DEV_OFF_PODIUM_HEIGHT,
+        ),
+        # Groups filled 92% of the width, right on the escape trigger: still
+        # groups pumped the zoom in and out every few seconds.
+        group_maximum_width_occupancy=min(
+            automation.group_maximum_width_occupancy, _DEV_GROUP_MAXIMUM_WIDTH,
+        ),
+        group_minimum_width_occupancy=min(
+            automation.group_minimum_width_occupancy, _DEV_GROUP_MINIMUM_WIDTH,
+        ),
+    )
+
+
+_DEV_SUBJECT_MINIMUM = 0.60
+_DEV_SUBJECT_MAXIMUM = 0.74
+_DEV_PODIUM_HEIGHT = 0.70
+# Body box (head top to feet) plus padding: feet near 0.91 of the frame
+# under the 0.10 headroom line. At 0.76 the feet sat at ~0.81 and the user
+# saw "way too much room under the feet" (virtual 10-25 P notes).
+_DEV_OFF_PODIUM_HEIGHT = 0.86
+_DEV_GROUP_MAXIMUM_WIDTH = 0.80
+_DEV_GROUP_MINIMUM_WIDTH = 0.66
+
+
+_LEGS_SWITCH_SECONDS = 0.6
+_LEGS_IN_FRAME = 0.95
+# Legs show when the full box reaches this far from the hips to the feet;
+# a music stand hiding the shins still counts as hidden (user design).
+_LEGS_REACH = 0.7
+
+
+class _LegsVisibility:
+    """Whether a lone locked person's legs are hidden (lectern, stand).
+
+    The preacher view is for a person whose legs something hides (user
+    design, 2026-10-25), in addition to the podium region drawn at
+    calibration -- which said "not podium" for 8 s of a preacher standing
+    at the pulpit (virtual 10-25 P, 58-66 s).
+    Feet seen say legs visible, and so do hips seen with the feet they put
+    inside the frame, if the person's box reaches toward those feet; hips
+    not seen where the person's proportions put them inside the frame, or a
+    box ending near the hips, say hidden. Hips or feet below the frame (a
+    tight shot) say nothing: a preacher whose hips just cleared the pulpit from its step
+    read as legs seen, and the podium shot zoomed out 3427 -> 2935 at arm to
+    fit feet behind it, then back in (virtual 10-25 P, 5.5 s: "why did this
+    fast motion start"). Either way it must hold for SWITCH seconds: walking
+    past a stand is not standing at one.
+    """
+
+    def __init__(self) -> None:
+        self._hidden: bool | None = None
+        self._evidence: bool | None = None
+        self._since = 0.0
+        self._track: int | None = None
+
+    def update(self, snapshot: TrackingSnapshot, now: float) -> bool | None:
+        subjects = [item for item in snapshot.subjects if item.extent is not None]
+        if len(subjects) != 1 or subjects[0].body is None:
+            return self._hidden if len(subjects) == 1 else None
+        subject = subjects[0]
+        if subject.track_id != self._track:
+            self._track, self._hidden, self._evidence = subject.track_id, None, None
+        body = subject.body
+        evidence: bool | None
+        feet = subject.bounds.y + subject.bounds.height
+        if body.ankle_y is not None and "ankle_y" not in body.estimated:
+            evidence = False
+        elif body.hip_y is not None and "hip_y" not in body.estimated:
+            # Hips seen and the feet they imply inside the frame: the legs
+            # show only if the person's own box reaches down toward those
+            # feet. At the lectern it stopped at the hips while the estimate
+            # put the feet at 0.97 of the frame, and the shot stayed
+            # full-length (the user on virtual 10-25 P: "it is still really
+            # zoomed out here", "moving back for no reason", "doesnt zoom
+            # into podium mode").
+            if feet >= 1.0:
+                evidence = None
+            else:
+                reach = subject.extent.y + subject.extent.height
+                evidence = reach < body.hip_y + _LEGS_REACH * (feet - body.hip_y)
+        elif (
+            body.head_top is not None
+            and "head_top" not in body.estimated
+            and (body.hip_y is None or body.hip_y < _LEGS_IN_FRAME)
+        ):
+            evidence = True
+        else:
+            evidence = None
+        if evidence is None:
+            return self._hidden
+        if evidence != self._evidence:
+            self._evidence, self._since = evidence, now
+        if self._hidden is None or (
+            evidence != self._hidden and now - self._since >= _LEGS_SWITCH_SECONDS
+        ):
+            self._hidden = evidence
+        return self._hidden
+
+
+_STATURE_WINDOW_SECONDS = 2.0
+_STATURE_MEMORY_SECONDS = 3.0
+
+
+class _StatureMemory:
+    """Each tracked person's height, head top to feet, held steady.
+
+    Off the podium the feet come from the hips, and the hip joint wanders:
+    the body box's height jumped 15-25% between frames (virtual 10-25 P).
+    A wider request acts at once while a tighter one waits, so that noise
+    ratcheted the shot wide -- feet at 0.66-0.74 of the frame for most of
+    the run. A person's height does not change that fast. Keep the median
+    of the last WINDOW, in camera angle so a zoom does not read as growth,
+    and keep it through a moment with no hips (walking past a stand):
+    what is known, estimated over time (user design, 2026-10-26).
+    """
+
+    def __init__(self) -> None:
+        self._readings: dict[int, list[tuple[float, float]]] = {}
+
+    def steady(
+        self, snapshot: TrackingSnapshot, zoom: float, now: float, *, podium: bool,
+    ) -> TrackingSnapshot:
+        span = speed_model.frame_units("tilt", zoom)
+        for key in [key for key, items in self._readings.items()
+                    if not items or now - items[-1][0] > _STATURE_MEMORY_SECONDS]:
+            del self._readings[key]
+        if podium or span <= 0:
+            # At a lectern the frame's bottom is the lectern, not the feet.
+            return snapshot
+        subjects = []
+        for subject in snapshot.subjects:
+            body = subject.body
+            if subject.extent is None or body is None or body.head_top is None:
+                subjects.append(subject)
+                continue
+            readings = self._readings.setdefault(subject.track_id, [])
+            if any(value is not None and value > body.head_top for value in (body.hip_y, body.ankle_y)):
+                readings.append((now, subject.bounds.height * span))
+            readings[:] = [item for item in readings if item[0] >= now - _STATURE_WINDOW_SECONDS] or readings[-1:]
+            if not readings:
+                subjects.append(subject)
+                continue
+            height = sorted(value for _, value in readings)[len(readings) // 2] / span
+            bounds = subject.bounds
+            subjects.append(replace(subject, bounds=NormalizedRect(bounds.x, bounds.y, bounds.width, height)))
+        return replace(snapshot, subjects=tuple(subjects))
+
+
+def _cut_at_lectern(snapshot: TrackingSnapshot) -> TrackingSnapshot:
+    """Body boxes ending where the person is last visible (preacher view)."""
+
+    subjects = []
+    for subject in snapshot.subjects:
+        if subject.extent is None:
+            subjects.append(subject)
+            continue
+        cut = body_box(subject.extent, subject.body, podium=True)
+        subjects.append(subject if cut is None else replace(subject, bounds=NormalizedRect(
+            subject.bounds.x, cut.y, subject.bounds.width, cut.height,
+        )))
+    return replace(snapshot, subjects=tuple(subjects))
+
+
+def _widened_to_extent(snapshot: TrackingSnapshot) -> TrackingSnapshot:
+    """Body boxes as wide as each subject's full box (head-to-feet kept)."""
+
+    subjects = []
+    for subject in snapshot.subjects:
+        extent = subject.extent
+        if extent is None:
+            subjects.append(subject)
+            continue
+        subjects.append(replace(subject, bounds=NormalizedRect(
+            extent.x, subject.bounds.y, extent.width, subject.bounds.height,
+        )))
+    return replace(snapshot, subjects=tuple(subjects))
+
+
+def _with_body_boxes(
+    snapshot: TrackingSnapshot, *, podium: bool = False, full_width: bool = True,
+) -> TrackingSnapshot:
+    """Narrow each subject to its body box, keeping the full box as extent."""
+
+    subjects = []
+    for subject in snapshot.subjects:
+        narrowed = body_box(subject.bounds, subject.body, podium=podium, full_width=full_width)
+        if narrowed is None or narrowed.area <= 0:
+            subjects.append(subject)
+        else:
+            subjects.append(replace(subject, bounds=narrowed, extent=subject.bounds))
+    return replace(snapshot, subjects=tuple(subjects))
+
+
+def _body_reference_targets(
+    targets: tuple[SubjectReferenceTarget, ...] | None,
+    snapshot: TrackingSnapshot,
+    geometry: PtzGeometryModel,
+    actual: PtzMotorPose,
+) -> tuple[SubjectReferenceTarget, ...] | None:
+    """Size framing on each locked person's body box where the PTZ sees it."""
+
+    if not targets:
+        return targets
+    bodies = {item.track_id: item.bounds for item in snapshot.subjects if item.extent is not None}
+    sized = []
+    for target in targets:
+        body = bodies.get(target.lock_id)
+        if body is not None:
+            try:
+                target = replace(target, bounds=geometry.ptz_rect_to_reference(body, actual))
+            except ValueError:
+                pass
+        sized.append(target)
+    return tuple(sized)
+
+
+def _torso_span(snapshot: TrackingSnapshot) -> tuple[float, float] | None:
+    """Leftmost and rightmost torso centre, when every subject has one."""
+
+    xs = [item.body.torso_x for item in snapshot.subjects
+          if item.extent is not None and item.body is not None and item.body.torso_x is not None]
+    if not xs or len(xs) != len(snapshot.subjects):
+        return None
+    return min(xs), max(xs)
+
+
+def _extent_union(snapshot: TrackingSnapshot) -> NormalizedRect | None:
+    """Union of the full boxes, only when every subject has a body box."""
+
+    subjects = tuple(snapshot.subjects)
+    if not subjects or any(item.extent is None for item in subjects):
+        return None
+    left = min(item.extent.x for item in subjects)
+    top = min(item.extent.y for item in subjects)
+    right = max(item.extent.x + item.extent.width for item in subjects)
+    bottom = max(item.extent.y + item.extent.height for item in subjects)
+    return NormalizedRect(left, top, right - left, bottom - top)
+
+
 def _subject_union(snapshot: TrackingSnapshot) -> NormalizedRect | None:
     subjects = tuple(snapshot.subjects)
     if not subjects:
@@ -1817,7 +2112,9 @@ def _subject_union(snapshot: TrackingSnapshot) -> NormalizedRect | None:
     top = min(item.bounds.y for item in subjects)
     right = max(item.bounds.x + item.bounds.width for item in subjects)
     bottom = max(item.bounds.y + item.bounds.height for item in subjects)
-    return NormalizedRect(left, top, right - left, bottom - top).clamped()
+    # Not clamped: Dev body boxes reach past the frame when the shot is too
+    # tight, and framing must see that (release boxes are inside it anyway).
+    return NormalizedRect(left, top, right - left, bottom - top)
 
 
 def _reference_target_union(

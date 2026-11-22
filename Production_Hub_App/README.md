@@ -90,6 +90,12 @@ From a terminal, the same thing is
 Use the python.org 3.12 framework Python: it has the app's requirements, and a
 plain `python3` may resolve to another install that does not.
 
+Or double-click `Launch Production Hub Dev.command` in the repository root.
+It opens Terminal and runs the same source entry point. Keep that Terminal
+window open while using Dev. Opening the generated `.build/dev/Production Hub
+Dev.app` directly only launches its Python runtime without the source entry
+point, so use the command file instead.
+
 On macOS that relaunches the GUI through `.build/dev/Production Hub Dev.app`, a
 small stable wrapper that loads the **live source tree** while supplying its own
 bundle identity (`org.icas.productionhub.dev`). Source edits change what it

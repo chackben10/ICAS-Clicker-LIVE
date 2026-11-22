@@ -428,27 +428,101 @@ class PtzGeometryModel:
     ) -> NormalizedRect:
         """Project a PTZ detection through the estimated current viewport."""
 
+        return _bounds([
+            self.ptz_point_to_reference(x, y, current_pose)
+            for x, y in (
+                (bounds.x, bounds.y),
+                (bounds.x + bounds.width, bounds.y),
+                (bounds.x + bounds.width, bounds.y + bounds.height),
+                (bounds.x, bounds.y + bounds.height),
+            )
+        ])
+
+    def ptz_point_to_reference(
+        self, x: float, y: float, current_pose: PtzMotorPose,
+    ) -> tuple[float, float]:
+        """One PTZ image point in the reference frame, not clamped to it:
+        the PTZ sees past the Audience camera's edges (the back of the
+        platform is above its picture)."""
+
         anchor, center_x, center_y, scale = self._pose_projection(current_pose)
-        points = []
-        for x, y in (
-            (bounds.x, bounds.y),
-            (bounds.x + bounds.width, bounds.y),
-            (bounds.x + bounds.width, bounds.y + bounds.height),
-            (bounds.x, bounds.y + bounds.height),
-        ):
-            projected = _project_normalized(
-                anchor.ptz_to_audience,
-                x * anchor.ptz_size[0],
-                y * anchor.ptz_size[1],
-                anchor.audience_size,
+        projected = _project_normalized(
+            anchor.ptz_to_audience,
+            x * anchor.ptz_size[0],
+            y * anchor.ptz_size[1],
+            anchor.audience_size,
+        )
+        return (
+            center_x + (projected[0] - anchor.center_x) * scale,
+            center_y + (projected[1] - anchor.center_y) * scale,
+        )
+
+    def reference_rect_to_ptz_image(
+        self,
+        bounds: NormalizedRect,
+        current_pose: PtzMotorPose,
+    ) -> NormalizedRect:
+        """Exact inverse of `ptz_rect_to_reference`.
+
+        Deliberately NOT clamped to the image. A locked person who has stepped
+        out of the PTZ frame projects to a rectangle outside [0, 1], and that
+        is the whole point: the composition can then measure how far outside
+        they are and widen by exactly enough to bring them back.
+        """
+
+        return _unclamped_bounds([
+            self.reference_point_to_ptz_image(x, y, current_pose)
+            for x, y in (
+                (bounds.x, bounds.y),
+                (bounds.x + bounds.width, bounds.y),
+                (bounds.x + bounds.width, bounds.y + bounds.height),
+                (bounds.x, bounds.y + bounds.height),
             )
-            points.append(
-                (
-                    center_x + (projected[0] - anchor.center_x) * scale,
-                    center_y + (projected[1] - anchor.center_y) * scale,
-                )
+        ])
+
+    def reference_point_to_ptz_image(
+        self, x: float, y: float, current_pose: PtzMotorPose,
+    ) -> tuple[float, float]:
+        """Exact inverse of `ptz_point_to_reference`, not clamped."""
+
+        anchor, center_x, center_y, scale = self._pose_projection(current_pose)
+        if abs(scale) < 1e-9:
+            raise ValueError("The PTZ pose projection is singular.")
+        try:
+            inverse = np.linalg.inv(
+                np.asarray(anchor.ptz_to_audience, dtype=np.float64)
             )
-        return _bounds(points)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("The calibration transform cannot be inverted.") from exc
+        projected = _project(
+            inverse,
+            (anchor.center_x + (x - center_x) / scale) * anchor.audience_size[0],
+            (anchor.center_y + (y - center_y) / scale) * anchor.audience_size[1],
+        )
+        return projected[0] / anchor.ptz_size[0], projected[1] / anchor.ptz_size[1]
+
+    def image_axis_motor_units(self, pose: PtzMotorPose) -> tuple[float, float]:
+        """Encoder displacement corresponding to one current image width/height.
+
+        Measure the local calibration derivative; telephoto framing needs much
+        less motor travel for the same image error than a wide shot.
+        """
+        polygon = self.reference_polygon_for_pose(pose)
+        width = max(x for x, _ in polygon)-min(x for x, _ in polygon)
+        height = max(y for _, y in polygon)-min(y for _, y in polygon)
+        # The derivative from the pose planes alone: the footprint's shape
+        # comes from the nearest calibration anchor, and a 32-unit step that
+        # changed anchor moved its centroid by a jump, not a derivative --
+        # one image width read as 371 pan units instead of ~4,000 (virtual
+        # 10-25 P, 141.8 s), mid-sprint.
+        _, cx, cy, _ = self._pose_projection(pose)
+        _, pan_x, _, _ = self._pose_projection(PtzMotorPose(pose.pan+32,pose.tilt,pose.zoom))
+        _, _, tilt_y, _ = self._pose_projection(PtzMotorPose(pose.pan,pose.tilt+32,pose.zoom))
+        dx = pan_x-cx
+        dy = tilt_y-cy
+        if abs(dx)<1e-9 or abs(dy)<1e-9:
+            raise ValueError("Calibration has no usable pan/tilt image derivative.")
+        return abs(32*width/dx), abs(32*height/dy)
 
     def reference_rect_to_ptz_image(
         self,

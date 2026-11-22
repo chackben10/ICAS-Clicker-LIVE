@@ -172,9 +172,10 @@ class NDIVideoSource:
         last_performance_check = 0.0
         received_frames = 0
         dropped_frames = 0
-        minimum_interval = 1.0 / max(1.0, self.settings.publish_fps)
-
         while not self._stop_event.is_set() and self._output_active.is_set():
+            # Re-read each frame: PTZ automation raises the rate while a
+            # subject is moving (VideoService.set_publish_rate).
+            minimum_interval = 1.0 / max(1.0, self.settings.publish_fps)
             frame = NativeVideoFrame()
             result = int(runtime.library.ph_ndi_receiver_capture_video(receiver, 250, ctypes.byref(frame)))
             now = time.monotonic()

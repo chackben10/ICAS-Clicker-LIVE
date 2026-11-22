@@ -122,7 +122,6 @@ def test_release_and_dev_follow_the_improved_tracking_setting(monkeypatch, tmp_p
         app_main._run(app_main.parse_args([]))
     assert service.motion_easing_enabled is enabled
     assert service.tracking_refinements_enabled is enabled
-    assert service.safe_zone_tracking_enabled is enabled
     assert tracking.validated_boxes_enabled is enabled
 
 
@@ -139,7 +138,7 @@ def test_improved_tracking_can_be_switched_off_mid_session(tmp_path):
     fallback.automation.improved_tracking_enabled = False
     service.reconfigure(fallback)
     assert not service.tracking_refinements_enabled and not service.motion_easing_enabled
-    assert not service.safe_zone_tracking_enabled and not tracking.validated_boxes_enabled
+    assert not tracking.validated_boxes_enabled
 
 
 def test_improved_tracking_setting_defaults_on_and_round_trips():

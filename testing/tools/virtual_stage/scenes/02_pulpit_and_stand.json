@@ -1,0 +1,140 @@
+{
+ "name": "Pulpit, sidesteps and a music stand",
+ "description": "Preaches at the pulpit (hips hidden), sidesteps out and back, then moves behind the music stand (knees and feet visible). The framing should stay 'head to lectern'.",
+ "duration": 70,
+ "arm_at": 2.0,
+ "camera": {
+  "frame": "speaker",
+  "occupancy": 0.8
+ },
+ "people": [
+  {
+   "id": "speaker",
+   "actor": "dark_coat",
+   "role": "target",
+   "at": [
+    0.0,
+    -2.55
+   ],
+   "script": [
+    {
+     "wait": 10
+    },
+    {
+     "walk": [
+      [
+       0.85,
+       -2.4
+      ]
+     ],
+     "speed": 0.6
+    },
+    {
+     "wait": 4
+    },
+    {
+     "walk": [
+      [
+       0.0,
+       -2.55
+      ]
+     ],
+     "speed": 0.6
+    },
+    {
+     "wait": 8
+    },
+    {
+     "walk": [
+      [
+       -0.9,
+       -2.3
+      ]
+     ],
+     "speed": 0.6
+    },
+    {
+     "wait": 3
+    },
+    {
+     "walk": [
+      [
+       0.0,
+       -2.55
+      ]
+     ],
+     "speed": 0.6
+    },
+    {
+     "wait": 6
+    },
+    {
+     "walk": [
+      [
+       1.22,
+       -2.15
+      ]
+     ],
+     "speed": 0.7
+    },
+    {
+     "wait": 25
+    }
+   ]
+  },
+  {
+   "id": "c1",
+   "actor": "congregant_0",
+   "seat": [
+    "L",
+    1,
+    0.55
+   ]
+  },
+  {
+   "id": "c2",
+   "actor": "congregant_1",
+   "seat": [
+    "R",
+    1,
+    0.3
+   ]
+  },
+  {
+   "id": "c3",
+   "actor": "congregant_2",
+   "seat": [
+    "L",
+    3,
+    0.25
+   ]
+  },
+  {
+   "id": "c4",
+   "actor": "congregant_3",
+   "seat": [
+    "R",
+    2,
+    0.7
+   ]
+  },
+  {
+   "id": "c5",
+   "actor": "congregant_4",
+   "seat": [
+    "L",
+    5,
+    0.75
+   ]
+  },
+  {
+   "id": "c6",
+   "actor": "congregant_5",
+   "seat": [
+    "R",
+    4,
+    0.45
+   ]
+  }
+ ]
+}

@@ -75,6 +75,7 @@ class FramingEngine:
         subject_targets_locked: bool = False,
         locked_reference_targets: Sequence[SubjectReferenceTarget] | None = None,
         two_person_portrait_enabled: bool = False,
+        legs_hidden: bool | None = None,
     ) -> FramingDecision:
         mode = config.mode
         if mode == "off":
@@ -247,14 +248,20 @@ class FramingEngine:
         podium = bool(
             config.podium_zoom_enabled
             and len(selected) == 1
-            and any(
-                region.kind == "podium"
-                and _podium_region_contains(
-                    region,
-                    *_subject_floor(selected[0][1]),
-                    horizontal_inset_ratio=config.podium_region_horizontal_inset_ratio,
+            and (
+                # Dev: legs a lectern or stand hides get the preacher view
+                # wherever it stands (user design, 2026-10-25); the drawn
+                # region keeps it as it was, music stand and all.
+                bool(legs_hidden)
+                or any(
+                    region.kind == "podium"
+                    and _podium_region_contains(
+                        region,
+                        *_subject_floor(selected[0][1]),
+                        horizontal_inset_ratio=config.podium_region_horizontal_inset_ratio,
+                    )
+                    for region in usable_regions
                 )
-                for region in usable_regions
             )
         )
         outside_frame: list[tuple[str, NormalizedRect, float]] = []

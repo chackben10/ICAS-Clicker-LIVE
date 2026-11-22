@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Any, Iterable
 
 from production_hub.calibration.relocalization import RelocalizationSnapshot
-from production_hub.tracking import appearance
+from production_hub.integrations.panasonic_awp import speed_model
 from production_hub.tracking.models import (
     NormalizedRect,
     SubjectReferenceTarget,
@@ -32,6 +32,12 @@ class SubjectLockObservation:
     held_locks: int = 0
     ptz_matches: int = 0
     reference_targets: tuple[SubjectReferenceTarget, ...] = ()
+    # Audience matches whose detector ID was bound while the PTZ saw the same
+    # person -- identity proven, not merely inferred from motion.
+    verified_audience_matches: int = 0
+    # Someone is passing the locked speaker and the lock is withholding the
+    # PTZ match until they separate: hold the shot, it is not a loss.
+    crossing: bool = False
 
 
 @dataclass(slots=True)
@@ -50,14 +56,61 @@ class _LockedSubject:
     pending_audience_frames: int = 0
     audience_offset_x: float = 0.0
     audience_offset_y: float = 0.0
-    # Running clothing-colour signature while matched in the PTZ view.
-    appearance: tuple[float, ...] = ()
+    # Strict identity (Dev): when the PTZ last saw this person, how tall they
+    # were there, and whether the Audience ID was proven against the PTZ.
+    ptz_seen_monotonic: float = 0.0
+    ptz_reference_height: float = 0.0  # angular (see _ReferenceCandidate)
+    ptz_height_samples: int = 0
+    # The same height learned slowly. Identity scoring compares against it,
+    # so the few seconds a lock spends on the wrong person do not teach it
+    # that person's height.
+    ptz_slow_height: float = 0.0
+    audience_verified: bool = False
+    # Strict identity: someone crossing in front (overlap, or a box that
+    # swells as two people merge) makes the detector ID worthless; match
+    # only near where the person was heading before the crossing began.
+    crossing_until: float = 0.0
+    last_ptz_height: float = 0.0
+    crossing_started: float = 0.0
+    crossing_anchor: NormalizedRect | None = None
+    crossing_velocity: tuple[float, float] = (0.0, 0.0)
+    # Strict identity: a new PTZ detector ID is adopted only after it stays
+    # plausible for several analyses in a row.
+    pending_ptz_track_id: int | None = None
+    pending_ptz_frames: int = 0
+    # Where the PTZ last saw them, and the PTZ-minus-Audience offset last
+    # proven for them; a new Audience binding that needs a very different
+    # offset is someone else standing nearby.
+    ptz_seen_center: tuple[float, float] | None = None
+    trusted_offset: tuple[float, float] | None = None
+    # This update's verified Audience observation (offset-applied), if any.
+    witness: NormalizedRect | None = None
+    # Their size and last position in the Audience view under a proven ID.
+    audience_reference_height: float = 0.0
+    audience_seen_center: tuple[float, float] | None = None
+    audience_seen_monotonic: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
 class _ReferenceCandidate:
     subject: TrackedSubject
     reference_bounds: NormalizedRect
+    # PTZ only: box height x the frame height at this pose (tilt motor
+    # units), meant to stay put as the lens zooms. Measured on the 10-18 and
+    # 10-25 telemetry, the approved calibration's frame height holds a
+    # standing speaker steadier across zoom (1.75-1.86x spread) than the
+    # speed model's (2.1-2.4x), whose zoom curve is off at 2600-3600; with
+    # it, a zoom-out read the speaker as 1.7x taller and handed the lock to a
+    # bystander (Sunday replay A). 0 is unknown: the feet were a guess.
+    angular_height: float = 0.0
+    # The detector's full box (limbs included) when ``reference_bounds`` is
+    # a narrower body box: people crossing touch here first, so crossings
+    # are judged on it.
+    reference_extent: NormalizedRect | None = None
+
+    @property
+    def crossing_bounds(self) -> NormalizedRect:
+        return self.reference_extent or self.reference_bounds
 
 
 class SubjectTargetLock:
@@ -94,7 +147,19 @@ class SubjectTargetLock:
         self._locks: list[_LockedSubject] = []
         self._next_lock_id = 1
         self._formation_deadline = 0.0
-        self._single = _SingleSubjectMemory()
+        # Dev: re-acquiring someone the PTZ lost needs a tight, speed-limited
+        # position match and a similar height. The wide release gate let the
+        # PTZ adopt a child or a passer-by as the locked speaker live.
+        self.strict_identity = False
+        # Recent reference-space positions of every PTZ detector ID, so a
+        # candidate's own motion can be compared with the locked person's.
+        self._ptz_history: dict[int, tuple[float, float, float]] = {}
+        # Per detector ID: when it was first seen continuously and its recent
+        # speeds, so a newcomer who has stood calmly in shot for a while can
+        # be taken back even without an Audience witness.
+        self._ptz_steady: dict[int, tuple[float, list[float]]] = {}
+        # Detector ID -> when it began overlapping the locked speaker.
+        self._overlap_since: dict[int, float] = {}
 
     @property
     def initialized(self) -> bool:
@@ -105,10 +170,12 @@ class SubjectTargetLock:
         return len(self._locks)
 
     def reset(self) -> None:
+        self._ptz_history.clear()
+        self._ptz_steady.clear()
+        self._overlap_since.clear()
         self._locks.clear()
         self._next_lock_id = 1
         self._formation_deadline = 0.0
-        self._single = _SingleSubjectMemory()
 
     def update(
         self,
@@ -152,6 +219,19 @@ class SubjectTargetLock:
                 lock_count=0,
             )
 
+        if self.strict_identity:
+            self._detect_crossings(ptz_candidates, now)
+            for locked in self._locks:
+                observed = next(
+                    (
+                        _offset_candidate(item, locked.audience_offset_x, locked.audience_offset_y)
+                        for item in audience_candidates
+                        if locked.audience_verified
+                        and item.subject.track_id == locked.audience_track_id
+                    ),
+                    None,
+                )
+                locked.witness = observed.reference_bounds if observed is not None else None
         # Match both views against the same pre-update prediction so neither
         # camera wins simply because it happened to be processed first.
         ptz_matches = self._match(ptz_candidates, source="ptz", now=now)
@@ -165,10 +245,9 @@ class SubjectTargetLock:
             # Give the new locks their own match pass so they contribute a
             # target on the very frame they join.
             ptz_matches = self._match(ptz_candidates, source="ptz", now=now)
-        if len(self._locks) == 1:
-            self._single.observe(self._locks[0], ptz_candidates, ptz_matches, now)
-            if self._locks[0].lock_id in ptz_matches:
-                self._single.note_walk("ptz", ptz_matches[self._locks[0].lock_id], now)
+        if self.strict_identity:
+            ptz_matches = self._confirm_reacquisitions(ptz_matches, audience_candidates, now)
+            self._remember_ptz_positions(ptz_candidates, now)
         audience_matches = self._match_audience(
             audience_candidates,
             ptz_matches,
@@ -186,9 +265,44 @@ class SubjectTargetLock:
                 continue
             self._update_motion(locked, selected.reference_bounds, now)
             if ptz_match is not None:
+                same_track = ptz_match.subject.track_id == locked.ptz_track_id
                 locked.ptz_track_id = ptz_match.subject.track_id
+                locked.ptz_seen_monotonic = now
+                locked.ptz_seen_center = ptz_match.reference_bounds.center
+                height = ptz_match.angular_height
+                # In a packed group the crossing flag can stay up for many
+                # seconds while the speaker's visible height genuinely
+                # changes; freezing it there handed the lock to a bystander
+                # of the old height (Sunday replay A). Keep learning while it
+                # is plainly the same detection changing gradually -- a box
+                # merged with someone stepping in front jumps at once.
+                gradual = (
+                    same_track
+                    and locked.last_ptz_height > 0.0
+                    and abs(height / locked.last_ptz_height - 1.0) <= _HEIGHT_GRADUAL
+                )
+                locked.last_ptz_height = height
+                if (now >= locked.crossing_until or gradual) and height > 0.0:
+                    locked.ptz_reference_height = (
+                        height if locked.ptz_reference_height <= 0
+                        else locked.ptz_reference_height + (height - locked.ptz_reference_height) * 0.2
+                    )
+                    locked.ptz_height_samples += 1
+                    locked.ptz_slow_height = (
+                        height if locked.ptz_slow_height <= 0
+                        else locked.ptz_slow_height + (height - locked.ptz_slow_height) * _SLOW_HEIGHT_ALPHA
+                    )
             if audience_match is not None:
                 locked.audience_track_id = audience_match.subject.track_id
+                if locked.audience_verified:
+                    height = audience_match.reference_bounds.height
+                    locked.audience_reference_height = (
+                        height if locked.audience_reference_height <= 0
+                        else locked.audience_reference_height
+                        + (height - locked.audience_reference_height) * 0.2
+                    )
+                    locked.audience_seen_center = audience_match.reference_bounds.center
+                    locked.audience_seen_monotonic = now
 
         # Retirement runs on post-update freshness: a lock that just matched
         # has only now had its timestamp advanced.
@@ -225,11 +339,6 @@ class SubjectTargetLock:
                         bounds=locked.reference_bounds,
                         confidence=selected.subject.confidence,
                         source="ptz" if ptz_match is not None else "audience",
-                        velocity_x=locked.velocity_x,
-                        observed_x=(locked.observed_bounds or locked.reference_bounds).center[0],
-                        observed_at=locked.last_seen_monotonic,
-                        observed_top=(locked.observed_bounds or locked.reference_bounds).y,
-                        observed_bottom=(lambda b: b.y + b.height)(locked.observed_bounds or locked.reference_bounds),
                     )
                 )
                 continue
@@ -246,6 +355,9 @@ class SubjectTargetLock:
         return SubjectLockObservation(
             audience=_matched_snapshot(audience, audience_matches),
             ptz=_matched_snapshot(ptz, ptz_matches),
+            crossing=self.strict_identity and any(
+                now < getattr(item, "crossing_until", 0.0) for item in self._locks
+            ),
             initialized=True,
             lock_count=len(self._locks),
             matched_lock_count=(
@@ -258,6 +370,11 @@ class SubjectTargetLock:
             held_locks=held,
             ptz_matches=len(ptz_matches),
             reference_targets=tuple(reference_targets),
+            verified_audience_matches=sum(
+                1
+                for locked in self._locks
+                if locked.lock_id in audience_matches and locked.audience_verified
+            ),
         )
 
     def _recent_hold_target(
@@ -293,13 +410,19 @@ class SubjectTargetLock:
     def _formation_order(
         self,
         candidates: list[_ReferenceCandidate],
+        locked: Iterable[_ReferenceCandidate] = (),
     ) -> list[_ReferenceCandidate]:
         """Left to right, and never more people than the operator wants framed.
 
         Over the cap the most confident, most central people win: a shot of
         four is a stage-wide shot, not the group the operator pointed at.
+        Someone in the foreground below the stage is not in the group either:
+        a front-row listener locked at arm later handed their lock to a
+        crosser, and the pair's shot followed them into the pews (virtual
+        11_crowd_duo, every seed; the user: "why is this too zoomed out").
         """
 
+        candidates = _without_the_audience_below(candidates, locked)
         if len(candidates) > self.maximum_locked_subjects:
             candidates = sorted(
                 candidates,
@@ -355,9 +478,10 @@ class SubjectTargetLock:
             and not self._overlaps_existing_lock(candidate, now)
         ]
         room = self.maximum_locked_subjects - len(self._locks)
-        for candidate in self._formation_order(arrivals)[:room]:
+        admitted = self._formation_order(arrivals, ptz_matches.values())[:room]
+        for candidate in admitted:
             self._append_lock(candidate, now)
-        return min(len(arrivals), room)
+        return len(admitted)
 
     def _overlaps_existing_lock(
         self,
@@ -392,6 +516,242 @@ class SubjectTargetLock:
             return set()
         self._locks = [item for item in self._locks if item.lock_id not in retired]
         return retired
+
+    def _candidate_velocity(
+        self, candidate: _ReferenceCandidate, now: float,
+    ) -> tuple[float, float] | None:
+        previous = self._ptz_history.get(candidate.subject.track_id)
+        if previous is None:
+            return None
+        stamp, x, y = previous
+        elapsed = now - stamp
+        if not (0.05 <= elapsed <= 1.0):
+            return None
+        cx, cy = candidate.reference_bounds.center
+        return (cx - x) / elapsed, (cy - y) / elapsed
+
+    def _settled_newcomer(
+        self, candidate: _ReferenceCandidate, locked: _LockedSubject, now: float,
+    ) -> bool:
+        """Someone who has stood calmly in the PTZ shot for a while.
+
+        Live 2026-10-18 the speaker walked away and came back to the podium
+        under a new ID with no Audience witness, and the far-unwitnessed rule
+        refused her for 41 s. A speaker back at the lectern stands still; a
+        child running about, the case that rule exists for, does not.
+        """
+
+        since, speeds = self._ptz_steady.get(candidate.subject.track_id, (now, []))
+        if now - since < _SETTLED_SECONDS or len(speeds) < 4:
+            return False
+        if not _height_consistent(locked, candidate, _REACQUIRE_HEIGHT_RANGE[1]):
+            return False
+        ordered = sorted(speeds)
+        return ordered[len(ordered) // 2] < _SETTLED_SPEED
+
+    def _remember_ptz_positions(self, candidates: list[_ReferenceCandidate], now: float) -> None:
+        present = set()
+        for candidate in candidates:
+            track = candidate.subject.track_id
+            present.add(track)
+            x, y = candidate.reference_bounds.center
+            previous = self._ptz_history.get(track)
+            since, speeds = self._ptz_steady.get(track, (now, []))
+            if previous is not None and now - previous[0] > 0.6:
+                since, speeds = now, []  # a gap breaks continuity
+            if previous is not None and 0.02 < now - previous[0] <= 0.6:
+                speeds = (speeds + [abs(x - previous[1]) / (now - previous[0])])[-24:]
+            self._ptz_steady[track] = (since, speeds)
+            self._ptz_history[track] = (now, x, y)
+        self._ptz_steady = {
+            track: value for track, value in self._ptz_steady.items()
+            if track in present or now - self._ptz_history.get(track, (0.0,))[0] <= 0.6
+        }
+        self._ptz_history = {
+            track: value for track, value in self._ptz_history.items() if now - value[0] <= 2.0
+        }
+
+    def _confirm_reacquisitions(
+        self,
+        ptz_matches: dict[int, _ReferenceCandidate],
+        audience_candidates: list[_ReferenceCandidate],
+        now: float,
+    ) -> dict[int, _ReferenceCandidate]:
+        """Adopt a *new* detector ID only after it holds up for a while.
+
+        A child running through the spot a speaker just vacated passes every
+        single-frame test; she does not pass three in a row, and her own speed
+        does not match a person who was standing still.
+        """
+
+        confirmed: dict[int, _ReferenceCandidate] = {}
+        # Locked group members trading detector IDs (the contested geometry
+        # in `_match`) is not a stranger arriving; the group shot is the same.
+        group_tracks = {
+            item.ptz_track_id for item in self._locks if item.ptz_track_id is not None
+        } if len(self._locks) > 1 else set()
+        for locked in self._locks:
+            candidate = ptz_matches.get(locked.lock_id)
+            if candidate is None:
+                continue
+            track = candidate.subject.track_id
+            if (track == locked.ptz_track_id or track in group_tracks) and now >= locked.crossing_until:
+                locked.pending_ptz_track_id = None
+                locked.pending_ptz_frames = 0
+                confirmed[locked.lock_id] = candidate
+                continue
+            # The wide camera still sees the locked person under an ID the
+            # PTZ proved earlier: a newcomer in the PTZ must be where that
+            # says they are. Live, a man seated in the front pews lined up
+            # within 0.07 of the speaker in reference space and was adopted.
+            witness = next(
+                (
+                    _offset_candidate(item, locked.audience_offset_x, locked.audience_offset_y)
+                    for item in audience_candidates
+                    if locked.audience_verified
+                    and item.subject.track_id == locked.audience_track_id
+                ),
+                None,
+            )
+            # The wide camera's view is up to ~0.6 s old (4 analyses a second
+            # plus latency): a sprinter is that far past it, and the witness
+            # refused him while the camera coasted to a stop (virtual 10-25
+            # P, seed 4, 142.2-143.3 s).
+            if witness is not None and _anchor_distance(
+                candidate.reference_bounds, witness.reference_bounds,
+            ) > _REACQUIRE_WITNESS_DISTANCE + abs(locked.velocity_x) * _WITNESS_AGE:
+                locked.pending_ptz_track_id = None
+                locked.pending_ptz_frames = 0
+                continue
+            if witness is None and locked.ptz_seen_center is not None and math.hypot(
+                candidate.reference_bounds.center[0] - locked.ptz_seen_center[0],
+                candidate.reference_bounds.center[1] - locked.ptz_seen_center[1],
+            ) > _REACQUIRE_UNWITNESSED_DISTANCE and not self._settled_newcomer(candidate, locked, now):
+                # Far from where the PTZ last saw them and nobody to vouch:
+                # wait for the person, or for the wide camera to find them.
+                locked.pending_ptz_track_id = None
+                locked.pending_ptz_frames = 0
+                continue
+            velocity = self._candidate_velocity(candidate, now)
+            # Horizontal only: people cross the stage sideways, while a box's
+            # vertical centre jumps whenever a lectern hides more or less of
+            # the body -- that jitter rejected the real speaker live.
+            # Unseen, a mover may have slowed: a sprinter who stopped was
+            # refused for his old speed until a stranger took his place
+            # (virtual 10-25 P, 143 s). Someone moving where a still person
+            # was is still refused (a child running through, live 10-18).
+            allowance = _REACQUIRE_VELOCITY_MISMATCH
+            if velocity is not None and locked.ptz_seen_monotonic > 0.0 and (
+                abs(velocity[0]) < abs(locked.velocity_x)
+                and (velocity[0] * locked.velocity_x >= 0.0 or abs(velocity[0]) < _REACQUIRE_VELOCITY_MISMATCH / 2.0)
+            ):
+                unseen = max(0.0, now - locked.ptz_seen_monotonic)
+                allowance += min(_REACQUIRE_SPEED_CHANGE * unseen, _REACQUIRE_SPEED_CHANGE_MAX)
+            # Just after someone crossed them the lock's own speed is stale
+            # (it held still while the crossing was unresolved), so a
+            # speaker who set off as a musician stepped in behind them read
+            # as a stranger moving where a still person stood, and the
+            # musician got the lock (virtual 10_crowd_single, 77 s). Their
+            # height still tells them apart.
+            if (
+                velocity is not None
+                and 0.0 < locked.crossing_until
+                and now - locked.crossing_until < _AFTER_CROSSING_SECONDS
+                and _height_matches(locked, candidate)
+            ):
+                velocity = None
+            if velocity is not None and abs(velocity[0] - locked.velocity_x) > allowance:
+                locked.pending_ptz_track_id = None
+                locked.pending_ptz_frames = 0
+                continue
+            # A renewal is a new ID. Someone the PTZ saw beside the speaker
+            # under an ID of their own is not the speaker renewed, however
+            # close: a musician 0.05 away took the lock when the speaker's
+            # box blinked as he set off (virtual 10_crowd_single, 38.5 s).
+            # A group's members trade IDs among themselves; holding them to
+            # this cost the Sunday group replays 3.5 points of framing.
+            since = self._ptz_steady.get(track, (now, []))[0]
+            fresh = len(self._locks) > 1 or since >= locked.ptz_seen_monotonic
+            if fresh and _looks_like_id_renewal(
+                locked, candidate, ptz_matches, now,
+            ):
+                locked.pending_ptz_track_id = None
+                locked.pending_ptz_frames = 0
+                confirmed[locked.lock_id] = candidate
+                continue
+            if track == locked.pending_ptz_track_id:
+                locked.pending_ptz_frames += 1
+            else:
+                locked.pending_ptz_track_id = track
+                locked.pending_ptz_frames = 1
+            if locked.pending_ptz_frames >= _REACQUIRE_CONFIRMATIONS:
+                locked.pending_ptz_track_id = None
+                locked.pending_ptz_frames = 0
+                confirmed[locked.lock_id] = candidate
+        return confirmed
+
+    def _detect_crossings(self, candidates: list[_ReferenceCandidate], now: float) -> None:
+        # Locked group members meeting each other is the contested-candidate
+        # case, handled by geometry in `_match`; crossings are bystanders
+        # passing a lone locked speaker.
+        if len(self._locks) != 1:
+            return
+        for locked in self._locks:
+            if locked.ptz_track_id is None or locked.ptz_seen_monotonic <= 0.0:
+                continue
+            mine = next(
+                (c for c in candidates if c.subject.track_id == locked.ptz_track_id),
+                None,
+            )
+            if mine is None:
+                continue
+            others = [other for other in candidates if other is not mine]
+            # A crossing is someone newly passing over the speaker. In a
+            # packed group neighbours overlap for minutes without crossing;
+            # re-flagging them kept identity on its weakest cues and handed
+            # the lock to a bystander (Sunday replay A).
+            overlapping_now = {
+                other.subject.track_id
+                for other in others
+                if other.crossing_bounds.intersection_over_union(mine.crossing_bounds)
+                > _CROSSING_OVERLAP
+            }
+            for track in overlapping_now:
+                self._overlap_since.setdefault(track, now)
+            self._overlap_since = {
+                track: since for track, since in self._overlap_since.items()
+                if track in overlapping_now
+            }
+            overlapped = any(
+                now - self._overlap_since[track] <= _CROSSING_HOLD_SECONDS
+                for track in overlapping_now
+            )
+            # A box also grows when someone simply steps out from behind a
+            # lectern; that is only a crossing if another person is right
+            # there now or was a moment ago (merged into this box).
+            nearby = any(
+                other.crossing_bounds.center_distance(mine.crossing_bounds) < _CROSSING_NEARBY
+                for other in others
+            ) or any(
+                track != locked.ptz_track_id
+                and now - stamp <= 0.5
+                and math.hypot(x - mine.reference_bounds.center[0], y - mine.reference_bounds.center[1])
+                < _CROSSING_NEARBY
+                for track, (stamp, x, y) in self._ptz_history.items()
+            )
+            swollen = (
+                nearby
+                and locked.ptz_height_samples >= _HEIGHT_SAMPLES
+                and mine.angular_height
+                > locked.ptz_reference_height * _CROSSING_SWELL
+            )
+            if not (swollen or overlapped):
+                continue
+            if now >= locked.crossing_until:
+                locked.crossing_started = now
+                locked.crossing_anchor = locked.observed_bounds or locked.reference_bounds
+                locked.crossing_velocity = (locked.velocity_x, locked.velocity_y)
+            locked.crossing_until = now + _CROSSING_HOLD_SECONDS
 
     def _contested_candidates(
         self,
@@ -439,7 +799,6 @@ class SubjectTargetLock:
 
         matches: dict[int, _ReferenceCandidate] = {}
         used_candidates: set[int] = set()
-        single = len(self._locks) == 1
         for locked in self._locks:
             ptz_match = ptz_matches.get(locked.lock_id)
             remembered_index = next(
@@ -457,29 +816,25 @@ class SubjectTargetLock:
                     if not _cross_view_compatible(ptz_match, candidate):
                         self._clear_audience_binding(locked)
                         continue
-                    closer = (
-                        _closer_detection_elsewhere(locked, ptz_match, candidate, candidates, used_candidates)
-                        if single else None
-                    )
-                    if closer is not None:
-                        # The PTZ has the subject; another wide detection is
-                        # clearly nearer that spot than the remembered ID. The
-                        # detector moved that ID to someone passing: rebind to
-                        # the nearer one now, while the PTZ can vouch for it.
-                        remembered_index = closer
-                        candidate = candidates[closer]
-                        locked.audience_track_id = candidate.subject.track_id
-                        locked.pending_audience_track_id = None
-                        locked.pending_audience_frames = 0
+                    if (
+                        self.strict_identity
+                        and not locked.audience_verified
+                        and not _offset_consistent(locked, ptz_match, candidate)
+                    ):
+                        # An ID adopted while the PTZ was blind is promoted to
+                        # verified only if it needs this person's usual
+                        # offset; live, a child's box nearby got promoted.
+                        self._clear_audience_binding(locked)
+                        continue
                     self._learn_audience_offset(locked, ptz_match, candidate)
+                    locked.audience_verified = True
+                    locked.trusted_offset = (locked.audience_offset_x, locked.audience_offset_y)
                 adjusted = _offset_candidate(
                     candidate,
                     locked.audience_offset_x,
                     locked.audience_offset_y,
                 )
-                if single and ptz_match is None and self._single.instant_reversal("audience", adjusted, now):
-                    continue
-                if not _audience_motion_plausible(locked, adjusted, now, single=len(self._locks) == 1):
+                if not _audience_motion_plausible(locked, adjusted, now):
                     # Detector IDs occasionally jump to another person after
                     # an occlusion. Treat that as a lost observation, never as
                     # permission to drive the camera across the room.
@@ -502,23 +857,21 @@ class SubjectTargetLock:
                 for index, candidate in enumerate(candidates):
                     if index in used_candidates:
                         continue
-                    if single and self._single.audience_companion(candidate.subject.track_id, now):
-                        # Seen alongside the subject: whoever carries this ID
-                        # is someone else, however close they have come.
-                        continue
                     adjusted = _offset_candidate(
                         candidate,
                         locked.audience_offset_x,
                         locked.audience_offset_y,
                     )
-                    if single and self._single.instant_reversal("audience", adjusted, now):
-                        continue
-                    if not _audience_motion_plausible(locked, adjusted, now, single=len(self._locks) == 1):
+                    if not _audience_motion_plausible(locked, adjusted, now):
                         continue
                     if _area_log_error(
                         predicted,
                         adjusted.reference_bounds,
                     ) > 1.0:
+                        continue
+                    if self.strict_identity and not _plausible_audience_replacement(
+                        locked, adjusted, now,
+                    ):
                         continue
                     compatible_replacements.append((index, adjusted))
                 if not compatible_replacements:
@@ -543,6 +896,9 @@ class SubjectTargetLock:
                 locked.audience_track_id = replacement_id
                 locked.pending_audience_track_id = None
                 locked.pending_audience_frames = 0
+                # Inferred from motion alone while the PTZ was blind; it may
+                # be someone else entirely (a child crossing, live 21:38:16).
+                locked.audience_verified = False
                 used_candidates.add(candidate_index)
                 matches[locked.lock_id] = adjusted
                 continue
@@ -568,6 +924,10 @@ class SubjectTargetLock:
                     item[1].reference_bounds,
                 ),
             )
+            if self.strict_identity and not _offset_consistent(locked, ptz_match, candidate):
+                locked.pending_audience_track_id = None
+                locked.pending_audience_frames = 0
+                continue
             if candidate.subject.track_id == locked.pending_audience_track_id:
                 locked.pending_audience_frames += 1
             else:
@@ -579,15 +939,14 @@ class SubjectTargetLock:
             locked.audience_track_id = candidate.subject.track_id
             locked.pending_audience_track_id = None
             locked.pending_audience_frames = 0
+            locked.audience_verified = True
+            locked.trusted_offset = (locked.audience_offset_x, locked.audience_offset_y)
             used_candidates.add(candidate_index)
             matches[locked.lock_id] = _offset_candidate(
                 candidate,
                 locked.audience_offset_x,
                 locked.audience_offset_y,
             )
-        if single and self._locks and self._locks[0].lock_id in matches:
-            self._single.note_audience(matches[self._locks[0].lock_id].subject.track_id, candidates, now)
-            self._single.note_walk("audience", matches[self._locks[0].lock_id], now)
         return matches
 
     @staticmethod
@@ -597,6 +956,7 @@ class SubjectTargetLock:
         locked.pending_audience_frames = 0
         locked.audience_offset_x = 0.0
         locked.audience_offset_y = 0.0
+        locked.audience_verified = False
 
     @staticmethod
     def _learn_audience_offset(
@@ -632,41 +992,37 @@ class SubjectTargetLock:
             remembered_id = (
                 locked.ptz_track_id if source == "ptz" else locked.audience_track_id
             )
+            crossing = (
+                self.strict_identity and source == "ptz" and now < locked.crossing_until
+            )
+            own_prediction = predicted
+            if crossing:
+                predicted = _crossing_prediction(locked, now)
+                remembered_id = None
             for candidate_index, candidate in enumerate(candidates):
-                if (
-                    single_lock
-                    and source == "ptz"
-                    and self._single.rejects(locked, candidate, now)
-                ):
-                    continue
-                if single_lock and source == "ptz" and self._single.instant_reversal("ptz", candidate, now):
-                    continue
-                if (
-                    single_lock
-                    and source == "ptz"
-                    and not _audience_motion_plausible(locked, candidate, now, single=True)
-                ):
-                    # One missed frame is not a licence to jump: when a
-                    # wider shot brings someone else in just as the subject
-                    # blinks out of detection, that person is too far from
-                    # where the subject could have got to.
-                    continue
                 distance = min(
                     predicted.center_distance(candidate.reference_bounds),
                     locked.reference_bounds.center_distance(candidate.reference_bounds),
                 )
+                if (
+                    self.strict_identity
+                    and source == "ptz"
+                    and locked.ptz_track_id is not None
+                    and candidate.subject.track_id == locked.ptz_track_id
+                    and not _id_still_this_person(locked, candidate, own_prediction, now)
+                ):
+                    # The PTZ tracker hands a dropped ID to whoever is
+                    # nearest its last box: the person missed for one
+                    # analysis, or whipped past at a sprint, and the ID
+                    # went to someone a fifth of a frame away, or to a
+                    # seated woman a third his height (virtual 10-25 P,
+                    # 119 s and 142.7 s). An ID is not a person: forget it,
+                    # so whoever holds it now is judged as a newcomer.
+                    locked.ptz_track_id = None
+                    remembered_id = None
                 same_source_id = (
                     candidate.subject.track_id == remembered_id
                     and not contested[candidate_index]
-                    and not (
-                        single_lock
-                        and len(candidates) > 1
-                        and _reverses_walk(locked, candidate, now)
-                        and any(
-                            other is not candidate and not _reverses_walk(locked, other, now)
-                            for other in candidates
-                        )
-                    )
                 )
                 # Grow the reacquisition gate slowly through detector dropouts,
                 # while retaining a finite bound that rejects unrelated people.
@@ -679,18 +1035,51 @@ class SubjectTargetLock:
                 iou = predicted.intersection_over_union(candidate.reference_bounds)
                 if distance > maximum and iou < 0.03:
                     continue
+                if (
+                    self.strict_identity
+                    and source == "ptz"
+                    and not same_source_id
+                    and not _plausible_ptz_reacquisition(locked, candidate, distance, now)
+                    and not (not single_lock and _revealed_under_their_head(locked, candidate, own_prediction))
+                ):
+                    continue
+                if crossing and not _plausible_after_crossing(locked, candidate, now):
+                    continue
                 size_error = abs(
                     math.log(
                         max(candidate.reference_bounds.area, 1e-6)
                         / max(predicted.area, 1e-6)
                     )
                 )
+                id_bonus = 0.10 if same_source_id else 0.0
+                if self.strict_identity and source == "ptz":
+                    # A remembered ID now on someone clearly shorter has
+                    # been handed to the person standing behind them (B
+                    # stopping in front of a musician, virtual 11_crowd_duo,
+                    # 48 s): it does not outvote the person's real box.
+                    id_bonus *= _id_bonus_share(locked, candidate)
                 score = (
                     distance
                     + min(1.5, size_error) * 0.035
                     - iou * 0.10
-                    - (0.10 if same_source_id else 0.0)
+                    - id_bonus
                 )
+                if (
+                    self.strict_identity and source == "ptz" and single_lock
+                    and now < locked.crossing_until + _AFTER_CROSSING_SECONDS
+                ):
+                    # Two people where one was, a moment after they
+                    # overlapped: position cannot tell them apart, height
+                    # can (the speaker 20% taller than the musician behind
+                    # him, virtual 10_crowd_single, 77 s). Only shorter
+                    # counts: taller is more of the same person showing,
+                    # stepping out from behind the front row (Sunday A).
+                    # Only around a crossing: a speaker who sat or bent down
+                    # lost the lock to a neighbour of their old height
+                    # (Sunday K, 63 s). Groups keep their own geometry
+                    # (`_contested_candidates`); height there lost the pair
+                    # more often.
+                    score += _height_penalty(locked, candidate)
                 pairs.append((score, locked.lock_id, candidate_index))
 
         return {
@@ -739,9 +1128,21 @@ class SubjectTargetLock:
         ):
             try:
                 bounds = geometry.ptz_rect_to_reference(subject.bounds, current_pose)
+                extent = (
+                    None if subject.extent is None
+                    else geometry.ptz_rect_to_reference(subject.extent, current_pose)
+                )
             except ValueError:
                 continue
-            candidates.append(_ReferenceCandidate(subject, bounds))
+            try:
+                frame_height = float(geometry.image_axis_motor_units(current_pose)[1])
+            except (ValueError, AttributeError, TypeError):
+                frame_height = speed_model.frame_units("tilt", current_pose.zoom)
+            candidates.append(_ReferenceCandidate(
+                subject, bounds,
+                angular_height=0.0 if _feet_from_a_guess(subject) else subject.bounds.height * frame_height,
+                reference_extent=extent,
+            ))
         return candidates
 
     @staticmethod
@@ -774,227 +1175,6 @@ class SubjectTargetLock:
         return candidates
 
 
-# --- single-subject reacquisition -------------------------------------------
-#
-# The operator's rule: once armed, follow that one person the whole time,
-# including off the stage, and never move to someone else on your own. The
-# match gate below is deliberately wide (sermon-zoom geometry is only
-# approximate), so while the one locked person is out of sight these checks
-# keep a different person from inheriting the lock:
-#
-#   companion  someone the PTZ saw at the same time as the subject is, by
-#              definition, not the subject (the next reader walking up while
-#              the last one leaves, 2026-09-20 132:40);
-#   behind     a person who walked off one way does not reappear behind the
-#              point where they vanished within a couple of seconds (the next
-#              speaker at the lectern after the preacher left right,
-#              2026-09-13 120:19);
-#   reversal   a detection by the exit that heads straight back onto the
-#              stage within seconds of the subject leaving is somebody coming
-#              in, not the subject turning on the spot;
-#   appearance a detection whose clothing colours clearly differ from the
-#              subject's is somebody else, however long the subject has been
-#              gone (pink sari vs black jacket; blue shirt vs black vest).
-#              Identically dressed people cannot be told apart this way.
-#
-# All three only reject; while the subject is matched nothing changes, and
-# group locks (more than one person) are untouched.
-_LOST_SECONDS = 0.35
-_COMPANION_MEMORY_SECONDS = 20.0
-_COMPANION_DUPLICATE_IOU = 0.30
-_DEPARTURE_SPEED = 0.025
-_BEHIND_SECONDS = 2.5
-_REVERSAL_SECONDS = 3.0
-_REVERSAL_EVIDENCE_SECONDS = 0.3
-# Median colour distance (tracking/appearance.py) above which a candidate is
-# not the lost subject. Our streams: one person over time 0.10-0.21 median;
-# different outfits 0.45-0.90 median.
-_DIFFERENT_APPEARANCE = 0.42
-# Reference widths/s: an established walk, and how long after last seeing the
-# walker an instant reversal at that pace is refused (then the lost-subject
-# rules above take over).
-_WALKING_SPEED = 0.04
-_INSTANT_REVERSAL_SECONDS = 1.0
-_SWAP_PACE_RATIO = 0.8
-_NEIGHBOUR_DISTANCE = 0.10  # someone this close in the wide camera (feet, not the pews below) could take the ID
-_NEIGHBOUR_SECONDS = 1.5
-_APPEARANCE_HISTORY = 6
-
-
-@dataclass(slots=True)
-class _SingleSubjectMemory:
-    companions: dict[int, float] = field(default_factory=dict)
-    # track id -> (first seen, first x, last seen, last x) in reference space
-    tracks: dict[int, tuple[float, float, float, float]] = field(default_factory=dict)
-    # (time, x, velocity_x) of the last observation before the subject was lost
-    departure: tuple[float, float, float] | None = None
-    looks: dict[int, list[tuple[float, ...]]] = field(default_factory=dict)
-    # Wide-camera detector IDs seen at the same time as the subject: someone else.
-    audience_companions: dict[int, float] = field(default_factory=dict)
-    # Per camera: (time, x, velocity) of the subject as that camera last saw them walk.
-    walks: dict[str, tuple[float, float, float]] = field(default_factory=dict)
-    # When the wide camera last saw someone else close to the subject.
-    neighbour_at: float = -1e9
-
-    def note_walk(self, source: str, match: _ReferenceCandidate, now: float) -> None:
-        x = match.reference_bounds.center[0]
-        walk = self.walks.get(source)
-        if walk is None or now - walk[0] > 1.0:
-            self.walks[source] = (now, x, 0.0)
-            return
-        seen, last_x, velocity = walk
-        measured = (x - last_x) / max(1e-3, now - seen)
-        weight = 1.0 - 0.5 ** ((now - seen) / 0.25)  # half per 0.25 s, at any rate
-        self.walks[source] = (now, x, velocity + (measured - velocity) * weight)
-
-    def instant_reversal(self, source: str, candidate: _ReferenceCandidate, now: float) -> bool:
-        """A walker this camera saw turning straight back at walking pace.
-
-        People slow before they turn back. A detection that has them
-        reversing at walking pace the instant they are next seen is a
-        detector ID that moved to someone else as they passed.
-        """
-
-        walk = self.walks.get(source)
-        if walk is None or now - self.neighbour_at > _NEIGHBOUR_SECONDS:
-            # An ID can only move to someone else if someone else is there;
-            # alone, an apparent reversal is the PTZ mapping jittering in a pan.
-            return False
-        seen, last_x, velocity = walk
-        if now - seen > _INSTANT_REVERSAL_SECONDS or abs(velocity) < _WALKING_SPEED:
-            return False
-        implied = (candidate.reference_bounds.center[0] - last_x) / max(1e-3, now - seen)
-        # A real turn starts slowly; a swapped ID is at once moving at the
-        # other person's full pace.
-        return implied * velocity < 0.0 and abs(implied) > max(_WALKING_SPEED, _SWAP_PACE_RATIO * abs(velocity))
-
-    def note_audience(self, matched_id: int, candidates: list, now: float) -> None:
-        matched = next((c for c in candidates if c.subject.track_id == matched_id), None)
-        if matched is None:
-            return
-        for candidate in candidates:
-            if candidate.subject.track_id == matched_id:
-                continue
-            if candidate.reference_bounds.intersection_over_union(matched.reference_bounds) >= _COMPANION_DUPLICATE_IOU:
-                continue  # a second box on the subject, not another person
-            self.audience_companions[candidate.subject.track_id] = now
-            if _anchor_distance(candidate.reference_bounds, matched.reference_bounds) <= _NEIGHBOUR_DISTANCE:
-                self.neighbour_at = now
-        self.audience_companions = {
-            track: seen for track, seen in self.audience_companions.items()
-            if now - seen <= _COMPANION_MEMORY_SECONDS
-        }
-
-    def audience_companion(self, track_id: int, now: float) -> bool:
-        seen = self.audience_companions.get(track_id)
-        return seen is not None and now - seen <= _COMPANION_MEMORY_SECONDS
-
-    def observe(
-        self,
-        locked: _LockedSubject,
-        candidates: list[_ReferenceCandidate],
-        matches: dict[int, _ReferenceCandidate],
-        now: float,
-    ) -> None:
-        for candidate in candidates:
-            track = candidate.subject.track_id
-            x = candidate.reference_bounds.center[0]
-            first = self.tracks.get(track)
-            if first is not None and now - first[2] > _LOST_SECONDS:
-                # The detector reused an ID after a gap: whoever carries it
-                # now starts a fresh history.
-                first = None
-                self.looks.pop(track, None)
-            self.tracks[track] = (first[0], first[1], now, x) if first else (now, x, now, x)
-            if candidate.subject.appearance:
-                history = self.looks.setdefault(track, [])
-                history.append(candidate.subject.appearance)
-                del history[:-_APPEARANCE_HISTORY]
-        self.tracks = {
-            track: entry for track, entry in self.tracks.items() if now - entry[2] <= _COMPANION_MEMORY_SECONDS
-        }
-        self.looks = {track: looks for track, looks in self.looks.items() if track in self.tracks}
-        match = matches.get(locked.lock_id)
-        if match is not None:
-            self.departure = None
-            if match.subject.appearance:
-                locked.appearance = appearance.blend(
-                    locked.appearance,
-                    match.subject.appearance,
-                    0.5 if not locked.appearance else 0.15,
-                )
-            for candidate in candidates:
-                if candidate.subject.track_id == match.subject.track_id:
-                    continue
-                duplicate = (
-                    candidate.reference_bounds.intersection_over_union(match.reference_bounds)
-                    >= _COMPANION_DUPLICATE_IOU
-                )
-                if not duplicate:
-                    self.companions[candidate.subject.track_id] = now
-            return
-        if self.departure is None and now - locked.last_seen_monotonic >= _LOST_SECONDS:
-            basis = locked.observed_bounds or locked.reference_bounds
-            self.departure = (locked.last_seen_monotonic, basis.center[0], locked.velocity_x)
-
-    def rejects(self, locked: _LockedSubject, candidate: _ReferenceCandidate, now: float) -> bool:
-        if now - locked.last_seen_monotonic < _LOST_SECONDS:
-            return False
-        track = candidate.subject.track_id
-        seen_together = self.companions.get(track)
-        if seen_together is not None and now - seen_together <= _COMPANION_MEMORY_SECONDS:
-            return True
-        entry = self.tracks.get(track)
-        if entry is not None and now - entry[2] > _LOST_SECONDS:
-            # A detector ID reused after a gap: its history belongs to
-            # whoever carried it before (often the subject), not this person.
-            entry = None
-        current = [candidate.subject.appearance] if candidate.subject.appearance else []
-        if locked.appearance:
-            history = (self.looks.get(track, []) + current) if entry is not None else current
-            distances = sorted(
-                value
-                for value in (appearance.distance(locked.appearance, look) for look in history)
-                if value is not None
-            )
-            if distances and distances[len(distances) // 2] > _DIFFERENT_APPEARANCE:
-                return True
-        if self.departure is None:
-            return False
-        left_at, exit_x, velocity = self.departure
-        if abs(velocity) < _DEPARTURE_SPEED:
-            return False
-        heading = 1.0 if velocity > 0 else -1.0
-        since = now - left_at
-        width = (locked.observed_bounds or locked.reference_bounds).width
-        x = candidate.reference_bounds.center[0]
-        if since <= _BEHIND_SECONDS and (x - exit_x) * heading < -max(0.02, 0.6 * width):
-            return True
-        if since <= _REVERSAL_SECONDS:
-            if entry is None or entry[2] - entry[0] < _REVERSAL_EVIDENCE_SECONDS:
-                # Not enough of this detection yet to tell its direction.
-                return True
-            if (entry[3] - entry[1]) * heading < -0.01:
-                return True
-        return False
-
-
-def _reverses_walk(locked: _LockedSubject, candidate: _ReferenceCandidate, now: float) -> bool:
-    """Would this detection mean a walking subject turned straight back?
-
-    Detector trackers swap IDs when two people pass: the ID then carries on
-    with the other person, in the opposite direction. A walker rarely turns
-    back the instant someone else appears.
-    """
-
-    if abs(locked.velocity_x) < _DEPARTURE_SPEED:
-        return False
-    basis = locked.observed_bounds or locked.reference_bounds
-    elapsed = max(1e-3, now - locked.last_seen_monotonic)
-    implied = (candidate.reference_bounds.center[0] - basis.center[0]) / elapsed
-    return implied * locked.velocity_x < 0.0 and abs(implied) > _DEPARTURE_SPEED
-
-
 def _currently_observed(
     subjects: Iterable[TrackedSubject],
     analysis_monotonic: float,
@@ -1015,6 +1195,321 @@ def _currently_observed(
 
 
 _CONTESTED_DISTANCE = 0.12
+
+
+def _plausible_ptz_reacquisition(
+    locked: _LockedSubject,
+    candidate: _ReferenceCandidate,
+    distance: float,
+    now: float,
+) -> bool:
+    """Whether a new PTZ detection can be the locked person (strict identity).
+
+    Continuity under the same detector ID is handled by the normal gate. A
+    *different* ID must be where this person could have walked since the
+    PTZ last saw them, and about their height: a child is roughly half an
+    adult's height, which the wide gate (0.55 of the reference frame, size
+    barely weighted) never rejected.
+    """
+
+    if locked.ptz_seen_monotonic <= 0.0:
+        return True
+    unseen = max(0.0, now - locked.ptz_seen_monotonic)
+    if distance > min(_REACQUIRE_MAXIMUM, _REACQUIRE_BASE + _REACQUIRE_SPEED * unseen):
+        return False
+    if not _height_consistent(locked, candidate, _REACQUIRE_HEIGHT_RANGE[1]):
+        return False
+    return True
+
+
+def _revealed_under_their_head(
+    locked: _LockedSubject, candidate: _ReferenceCandidate, predicted: NormalizedRect,
+) -> bool:
+    """A group member stepping out from behind someone: taller than the
+    re-acquisition bound allows, but their head and their centre line are
+    where the lock's own are.
+
+    Two people a fifth of a frame apart make every detection contested, so
+    the gray jacket's own box, 1.65x taller as he stepped out at arm, had to
+    pass the 1.55x height bound and failed; the shawl's lock took it when
+    her detection blinked, and her own became a third lock -- a stale group
+    member that held the shot wide (virtual 11-01 R, seed 2, 4.6 s).
+    """
+
+    box = candidate.reference_bounds
+    return (
+        abs(box.y - predicted.y) <= _REVEAL_HEAD
+        and abs(box.center[0] - predicted.center[0]) <= _REVEAL_HEAD
+        and candidate.angular_height >= locked.ptz_reference_height
+    )
+
+
+def _looks_like_id_renewal(
+    locked: _LockedSubject,
+    candidate: _ReferenceCandidate,
+    matches: dict[int, _ReferenceCandidate],
+    now: float,
+) -> bool:
+    """Vision renewed this person's ID: same spot, a moment later, no one near.
+
+    Detector IDs churn at frame edges and in groups; waiting three analyses
+    on every renewal drops the person each time. A stranger does not appear
+    exactly where the locked person was a fraction of a second ago.
+    """
+
+    if locked.ptz_seen_center is None or now - locked.ptz_seen_monotonic > _RENEWAL_WINDOW:
+        return False
+    if now < locked.crossing_until:
+        return False
+    cx, cy = candidate.reference_bounds.center
+    if math.hypot(cx - locked.ptz_seen_center[0], cy - locked.ptz_seen_center[1]) > _RENEWAL_DISTANCE:
+        return False
+    if not _height_consistent(locked, candidate, _REACQUIRE_HEIGHT_RANGE[1]):
+        return False
+    return True
+
+
+def _plausible_audience_replacement(
+    locked: _LockedSubject, candidate: _ReferenceCandidate, now: float,
+) -> bool:
+    """A blind-time Audience replacement must look like this person, here.
+
+    Live, a child crossing a hidden speaker's spot became her replacement
+    (area within 2.7x, motion plausible) and steered the camera 1,600 units.
+    """
+
+    if locked.audience_reference_height > 0.0:
+        ratio = candidate.reference_bounds.height / locked.audience_reference_height
+        if not (_REACQUIRE_HEIGHT_RANGE[0] <= ratio <= _REACQUIRE_HEIGHT_RANGE[1]):
+            return False
+    if locked.audience_seen_center is not None:
+        unseen = max(0.0, now - locked.audience_seen_monotonic)
+        cx, cy = candidate.reference_bounds.center
+        if math.hypot(cx - locked.audience_seen_center[0], cy - locked.audience_seen_center[1]) > min(
+            _REACQUIRE_MAXIMUM, _REACQUIRE_BASE + _REACQUIRE_SPEED * unseen,
+        ):
+            return False
+    return True
+
+
+def _id_still_this_person(
+    locked: _LockedSubject, candidate: _ReferenceCandidate, predicted: NormalizedRect, now: float,
+) -> bool:
+    """Whether the locked person's own PTZ ID is still on them: not much
+    shorter than they are, and their head no further from where it should
+    be than they could have gone since the PTZ last saw them.
+
+    Taller is the same person with more of them showing: the gray jacket
+    stepping out from behind the front row grew 0.3 -> 0.8 of the frame
+    under the same head, and lost his ID to the 2.4x bound and to a centre
+    that moved down with his legs -- held on the Audience camera alone, the
+    pair's shot stayed wide for 3 minutes (virtual 10-25 R, seed 0, 35 s).
+    """
+
+    box = candidate.subject.bounds
+    clipped = (
+        box.x <= _FRAME_EDGE or box.y <= _FRAME_EDGE
+        or box.x + box.width >= 1.0 - _FRAME_EDGE or box.y + box.height >= 1.0 - _FRAME_EDGE
+    )
+    # A box cut by the frame edge under-reads their height.
+    if not clipped and not _height_consistent(locked, candidate, math.inf):
+        return False
+    if locked.ptz_seen_monotonic <= 0.0:
+        return True
+    unseen = max(0.0, now - locked.ptz_seen_monotonic)
+    dx = candidate.reference_bounds.center[0] - predicted.center[0]
+    dy = candidate.reference_bounds.y - predicted.y
+    if dx * locked.velocity_x > 0.0:
+        # Ahead along their own walk is where a walker's box lands when it
+        # widens or the speed estimate trails: the shawl walking out of the
+        # pulpit at 0.2/s lost her own ID that way (virtual 10-25 R).
+        dx = math.copysign(max(0.0, abs(dx) - abs(locked.velocity_x) * _ID_JUMP_ALONG), dx)
+    return math.hypot(dx, dy) <= _ID_JUMP_BASE + _ID_JUMP_SPEED * unseen
+
+
+def _feet_from_a_guess(subject: TrackedSubject) -> bool:
+    """A body box whose feet come from hips the pose did not see.
+
+    Hidden hips are filled in from an offset learned in image units, so at
+    another zoom they land far off: behind a lectern at 1365 the shawl's
+    hips, learned at 2500, put her feet at twice her height, and when she
+    stepped out the real box read as half of her -- someone else -- and her
+    lock never took her back (virtual 11-01 R, 186 s). Such a height says
+    nothing about the person.
+    """
+
+    body = subject.body
+    if body is None or body.hip_y is None or "hip_y" not in body.estimated:
+        return False
+    return body.ankle_y is None or "ankle_y" in body.estimated
+
+
+def _height_consistent(
+    locked: _LockedSubject, candidate: _ReferenceCandidate, upper: float,
+) -> bool:
+    """Angular height within range, once a few samples define the person."""
+
+    if locked.ptz_height_samples < _HEIGHT_SAMPLES or candidate.angular_height <= 0.0:
+        return True
+    ratio = candidate.angular_height / max(1e-6, locked.ptz_reference_height)
+    return _REACQUIRE_HEIGHT_RANGE[0] <= ratio <= upper
+
+
+def _shortfall(locked: _LockedSubject, candidate: _ReferenceCandidate) -> float | None:
+    """How much shorter (log) the candidate is than the locked person's
+    slowly learned height; 0 when taller. None when unknown, or when the box
+    is cut at the top or bottom of the frame and so reads short."""
+
+    if (
+        locked.ptz_height_samples < _HEIGHT_SAMPLES
+        or locked.ptz_slow_height <= 0.0
+        or candidate.angular_height <= 0.0
+    ):
+        return None
+    box = candidate.subject.bounds
+    if box.y <= _FRAME_EDGE or box.y + box.height >= 1.0 - _FRAME_EDGE:
+        return None
+    return max(0.0, math.log(locked.ptz_slow_height / candidate.angular_height))
+
+
+def _height_matches(locked: _LockedSubject, candidate: _ReferenceCandidate) -> bool:
+    if _shortfall(locked, candidate) is None:
+        return False
+    return abs(math.log(candidate.angular_height / locked.ptz_slow_height)) <= _HEIGHT_MATCH
+
+
+def _height_penalty(locked: _LockedSubject, candidate: _ReferenceCandidate) -> float:
+    shortfall = _shortfall(locked, candidate)
+    return 0.0 if shortfall is None else _HEIGHT_WEIGHT * min(_HEIGHT_CAP, shortfall)
+
+
+def _id_bonus_share(locked: _LockedSubject, candidate: _ReferenceCandidate) -> float:
+    """All of the remembered-ID bonus within FULL of the person's height,
+    none past NONE shorter."""
+
+    shortfall = _shortfall(locked, candidate)
+    if shortfall is None:
+        return 1.0
+    return max(0.0, min(1.0, (_ID_SHARE_NONE - shortfall) / (_ID_SHARE_NONE - _ID_SHARE_FULL)))
+
+
+def _without_the_audience_below(
+    candidates: list[_ReferenceCandidate], locked: Iterable[_ReferenceCandidate] = (),
+) -> list[_ReferenceCandidate]:
+    """Drop people whose head is below the middle of the tallest person in
+    the PTZ shot and who are much shorter: the front row in the foreground.
+    Someone seated beside a standing speaker keeps their head near the
+    speaker's chest and stays."""
+
+    boxes = [item.subject.bounds for item in (*candidates, *locked)]
+    if not boxes:
+        return candidates
+    tallest = max(boxes, key=lambda box: box.height)
+    below = tallest.y + tallest.height * _AUDIENCE_HEAD_BELOW
+    return [
+        item
+        for item in candidates
+        if not (
+            item.subject.bounds.y > below
+            and item.subject.bounds.height < tallest.height * _AUDIENCE_HEIGHT
+        )
+    ]
+
+
+def _offset_consistent(
+    locked: _LockedSubject, ptz: _ReferenceCandidate, audience: _ReferenceCandidate,
+) -> bool:
+    """A new Audience binding must need about the offset this person had."""
+
+    if locked.trusted_offset is None:
+        return True
+    ptz_x, ptz_y = ptz.reference_bounds.center
+    audience_x, audience_y = audience.reference_bounds.center
+    return math.hypot(
+        (ptz_x - audience_x) - locked.trusted_offset[0],
+        (ptz_y - audience_y) - locked.trusted_offset[1],
+    ) <= _OFFSET_CONTINUITY
+
+
+def _crossing_prediction(locked: _LockedSubject, now: float) -> NormalizedRect:
+    anchor = locked.crossing_anchor or locked.reference_bounds
+    elapsed = min(2.0, max(0.0, now - locked.crossing_started))
+    vx, vy = locked.crossing_velocity
+    return NormalizedRect(
+        anchor.x + vx * elapsed, anchor.y + vy * elapsed, anchor.width, anchor.height,
+    ).clamped()
+
+
+def _plausible_after_crossing(
+    locked: _LockedSubject, candidate: _ReferenceCandidate, now: float,
+) -> bool:
+    predicted = _crossing_prediction(locked, now)
+    elapsed = max(0.0, now - locked.crossing_started)
+    if predicted.center_distance(candidate.reference_bounds) > (
+        _CROSSING_BASE + _CROSSING_SPEED * elapsed
+    ):
+        return False
+    if not _height_consistent(locked, candidate, _CROSSING_SWELL):
+        return False
+    return True
+
+
+# A detection overlapping the locked one, or the locked box growing this much
+# at once, means someone is crossing in front.
+_CROSSING_OVERLAP = 0.15
+_CROSSING_SWELL = 1.35
+_CROSSING_NEARBY = 0.12
+_CROSSING_HOLD_SECONDS = 0.8
+_CROSSING_BASE = 0.06
+_CROSSING_SPEED = 0.08
+_HEIGHT_GRADUAL = 0.10
+
+# Strict PTZ re-acquisition, in reference-frame units (the Audience view
+# spans the sanctuary; a brisk walk is ~0.1 of it per second).
+_REACQUIRE_BASE = 0.12
+_REACQUIRE_SPEED = 0.12
+_REACQUIRE_MAXIMUM = 0.40
+_REACQUIRE_HEIGHT_RANGE = (0.65, 1.55)
+_REACQUIRE_CONFIRMATIONS = 3
+_REACQUIRE_VELOCITY_MISMATCH = 0.10
+# How fast someone unseen may have slowed (reference units/s per s), up to
+# stopping from a sprint (~0.2).
+_REACQUIRE_SPEED_CHANGE = 0.15
+_REACQUIRE_SPEED_CHANGE_MAX = 0.15
+_REACQUIRE_WITNESS_DISTANCE = 0.06
+_WITNESS_AGE = 0.6
+_REACQUIRE_UNWITNESSED_DISTANCE = 0.15
+_OFFSET_CONTINUITY = 0.05
+_RENEWAL_WINDOW = 0.35
+_RENEWAL_DISTANCE = 0.05
+_SETTLED_SECONDS = 2.0
+_SETTLED_SPEED = 0.08
+_HEIGHT_SAMPLES = 4
+# How far the locked person's own ID may move from where they should be, in
+# reference units: a sprint is ~0.2/s, an ID handed to a neighbour jumps
+# 0.08 in one analysis.
+_ID_JUMP_BASE = 0.05
+# A revealed body keeps the head within this of where it was.
+_REVEAL_HEAD = 0.02
+_ID_JUMP_SPEED = 0.25
+_ID_JUMP_ALONG = 0.5
+_FRAME_EDGE = 0.01
+# Identity by height (strict, PTZ). The slow height has a time constant of
+# about 4 s at 12 analyses a second.
+_SLOW_HEIGHT_ALPHA = 0.02
+# Around a crossing a lone lock's match costs this much per unit of log
+# height shortfall, up to CAP: 20% shorter costs ~0.055.
+_HEIGHT_WEIGHT = 0.25
+_HEIGHT_CAP = 0.5
+# Height agreeing within this (log) excuses a stale speed after a crossing.
+_HEIGHT_MATCH = 0.12
+_AFTER_CROSSING_SECONDS = 1.0
+_ID_SHARE_FULL = 0.08
+_ID_SHARE_NONE = 0.20
+# Arm-time roster: a head below this fraction of the tallest person's box,
+# on someone shorter than this fraction of them, is the audience in front.
+_AUDIENCE_HEAD_BELOW = 0.5
+_AUDIENCE_HEIGHT = 0.6
 
 
 def _best_assignment(pairs: list[tuple[float, int, int]]) -> dict[int, int]:
@@ -1167,37 +1662,6 @@ def _anchor_distance(left: NormalizedRect, right: NormalizedRect) -> float:
     return math.hypot(left_x - right_x, left_y - right_y)
 
 
-def _closer_detection_elsewhere(
-    locked: _LockedSubject,
-    ptz: _ReferenceCandidate,
-    remembered: _ReferenceCandidate,
-    candidates: list[_ReferenceCandidate],
-    used: set[int],
-) -> int | None:
-    """Index of a wide detection clearly nearer the PTZ's subject than the remembered one."""
-
-    def gap(candidate: _ReferenceCandidate) -> float:
-        adjusted = _offset_candidate(candidate, locked.audience_offset_x, locked.audience_offset_y)
-        return _anchor_distance(ptz.reference_bounds, adjusted.reference_bounds)
-
-    remembered_gap = gap(remembered)
-    if remembered_gap <= _REBIND_MIN_GAP:
-        return None
-    nearer = [
-        (gap(candidate), index)
-        for index, candidate in enumerate(candidates)
-        if index not in used
-        and candidate is not remembered
-        and _cross_view_compatible(ptz, candidate)
-        and gap(candidate) + _REBIND_MARGIN < remembered_gap
-    ]
-    return min(nearer)[1] if nearer else None
-
-
-_REBIND_MIN_GAP = 0.04  # the remembered wide ID sits at least this far from where the PTZ has the subject
-_REBIND_MARGIN = 0.03  # ...and another detection is this much nearer
-
-
 def _cross_view_compatible(
     ptz: _ReferenceCandidate,
     audience: _ReferenceCandidate,
@@ -1214,6 +1678,7 @@ def _offset_candidate(
     offset_y: float,
 ) -> _ReferenceCandidate:
     bounds = candidate.reference_bounds
+    extent = candidate.reference_extent
     return _ReferenceCandidate(
         candidate.subject,
         NormalizedRect(
@@ -1222,6 +1687,10 @@ def _offset_candidate(
             bounds.width,
             bounds.height,
         ),
+        candidate.angular_height,
+        None if extent is None else NormalizedRect(
+            extent.x + offset_x, extent.y + offset_y, extent.width, extent.height,
+        ),
     )
 
 
@@ -1229,24 +1698,14 @@ def _audience_motion_plausible(
     locked: _LockedSubject,
     candidate: _ReferenceCandidate,
     now: float,
-    *,
-    single: bool = False,
 ) -> bool:
     elapsed = max(0.0, now - locked.last_seen_monotonic)
     predicted = _predicted_bounds(locked, now)
     # At the normal 4 fps cadence this admits purposeful walking but rejects
     # the large single-frame jumps produced when a wide-view detector ID is
-    # reassigned to somebody in the congregation. A lone locked subject may
-    # also run or turn back (~3 m/s off the smoothed prediction): with nobody
-    # else locked, following them matters more, and the area, two-frame, and
-    # identity checks still apply.
-    growth, ceiling = (SINGLE_AUDIENCE_DRIFT_PER_SECOND, SINGLE_AUDIENCE_DRIFT_MAX) if single else (0.10, 0.18)
-    maximum = min(ceiling, 0.045 + elapsed * growth)
+    # reassigned to somebody in the congregation.
+    maximum = min(0.18, 0.045 + elapsed * 0.10)
     return _anchor_distance(predicted, candidate.reference_bounds) <= maximum
-
-
-SINGLE_AUDIENCE_DRIFT_PER_SECOND = 0.18
-SINGLE_AUDIENCE_DRIFT_MAX = 0.30
 
 
 def _area_log_error(left: NormalizedRect, right: NormalizedRect) -> float:

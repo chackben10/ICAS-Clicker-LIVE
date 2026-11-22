@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterable, Sequence
 
+from production_hub.integrations.panasonic_awp import speed_model
 from production_hub.calibration.relocalization import (
     RelocalizationSnapshot,
     RelocalizationState,
@@ -33,6 +34,7 @@ from production_hub.core.config.models import (
     SceneRegionPoint,
 )
 from production_hub.tracking.models import (
+    BodyAnchors,
     NormalizedRect,
     TrackedSubject,
     TrackingSnapshot,
@@ -86,6 +88,22 @@ POSES: dict[str, tuple[float, float]] = {
 
 STAGE_FLOOR = 0.62
 
+# Where the body sits inside each pose's box, as fractions of the box:
+# (body height, head centre, shoulders, hips or None when hidden, torso x
+# offset from the box centre in reference units, reach above the head).
+# The boxes themselves are unchanged; this adds what body pose would see.
+ANATOMY: dict[str, tuple[float, float, float, float | None, float, float]] = {
+    "standing": (0.100, 0.06, 0.19, 0.52, 0.0, 0.0),
+    "turned_away": (0.098, 0.06, 0.19, 0.52, 0.0, 0.0),
+    "upper_body": (0.055, 0.12, 0.36, None, 0.0, 0.0),
+    "arms_spread": (0.078, 0.09, 0.27, 0.70, 0.0, 0.0),
+    "wide_gesture": (0.052, 0.12, 0.36, None, -0.019, 0.0),
+    "leaning_over_lectern": (0.048, 0.15, 0.40, None, 0.0, 0.0),
+    "raised_hand": (0.100, 0.06, 0.19, 0.52, -0.007, 0.026),
+    "crouching": (0.058, 0.10, 0.30, 0.65, 0.0, 0.0),
+    "seated": (0.062, 0.10, 0.28, 0.62, 0.0, 0.0),
+}
+
 
 @dataclass(frozen=True, slots=True)
 class WorldSubject:
@@ -99,16 +117,36 @@ class WorldSubject:
     seen_by_ptz: bool = True
     seen_by_audience: bool = True
     detector_suffix: int = 0
+    # Extra reach of the limbs beyond the pose box (left, right, up) in
+    # reference units: an arm thrown out or a hand raised. The torso does
+    # not move; the detected box grows.
+    reach: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     @property
     def rect(self) -> NormalizedRect:
         width, height = POSES[self.pose]
+        left, right, up = self.reach
         return NormalizedRect(
-            self.x - width / 2.0,
-            self.floor - height,
-            width,
-            height,
+            self.x - width / 2.0 - left,
+            self.floor - height - up,
+            width + left + right,
+            height + up,
         ).clamped()
+
+    @property
+    def body(self) -> BodyAnchors:
+        """What body pose would report, in reference coordinates."""
+
+        width, height = POSES[self.pose]
+        body_height, head, shoulders, hips, torso_dx, top_reach = ANATOMY[self.pose]
+        top = self.floor - height + top_reach
+        torso = self.x + torso_dx
+        return BodyAnchors(
+            head_x=torso, head_y=top + head * body_height, head_top=top,
+            shoulder_x=torso, shoulder_y=top + shoulders * body_height,
+            hip_x=None if hips is None else torso,
+            hip_y=None if hips is None else top + hips * body_height,
+        )
 
     def moved(self, **changes: object) -> WorldSubject:
         return replace(self, **changes)
@@ -175,6 +213,16 @@ def build_geometry() -> PtzGeometryModel:
     return PtzGeometryModel(Path("/approved/harness_sweep.json"), "harness", anchors)
 
 
+_GEOMETRY: PtzGeometryModel | None = None
+
+
+def _harness_geometry() -> PtzGeometryModel:
+    global _GEOMETRY
+    if _GEOMETRY is None:
+        _GEOMETRY = build_geometry()
+    return _GEOMETRY
+
+
 def locked_relocalization() -> RelocalizationSnapshot:
     return RelocalizationSnapshot(
         state=RelocalizationState.LOCKED,
@@ -214,6 +262,9 @@ def stage_regions() -> list[CameraSceneRegion]:
 # --- simulated camera -------------------------------------------------------
 
 # Full-scale AW speed (an offset of 49 from neutral) in motor units per second.
+# This linear motor is what the characterization tests (the single-subject
+# golden recording among them) were captured against. Stage simulation opts
+# into the measured AW-HE120 rates instead; see SimulatedPanasonic.
 _PAN_UNITS_PER_SECOND = 2600.0
 _TILT_UNITS_PER_SECOND = 1200.0
 _ZOOM_UNITS_PER_SECOND = 900.0
@@ -237,9 +288,16 @@ class SimulatedPanasonic:
     recording as continued motion rather than as a silent no-op.
     """
 
-    def __init__(self, pose: PtzMotorPose) -> None:
+    def __init__(self, pose: PtzMotorPose, *, measured_rates: bool = False) -> None:
         self.config = SimpleNamespace(enabled=True)
         self._state = _MotorState(pose.pan, pose.tilt, pose.zoom)
+        # The measured model includes the camera's own pan/tilt slowdown as it
+        # zooms in; the linear one runs ~3.5x too fast at sermon zoom.
+        self.measured_rates = measured_rates
+        # How much faster than the speed model the camera really moves
+        # (pan, tilt). Live 2026-10-18 tilt ran ~3x the model at mid zoom;
+        # a controller must stay calm when its model is wrong.
+        self.rate_error = (1.0, 1.0)
         self.pan_tilt_speed_commands: list[tuple[int, int]] = []
         self.zoom_speed_commands: list[int] = []
         self.absolute_commands: list[tuple[int, int, int]] = []
@@ -256,8 +314,18 @@ class SimulatedPanasonic:
         state = self._state
         # An AW speed above 50 drives the absolute pan and tilt coordinates
         # downward; zoom is not inverted. See velocity_controller.update.
-        state.pan -= (state.pan_speed - 50) / 49.0 * _PAN_UNITS_PER_SECOND * seconds
-        state.tilt -= (state.tilt_speed - 50) / 49.0 * _TILT_UNITS_PER_SECOND * seconds
+        pan_offset = state.pan_speed - 50
+        tilt_offset = state.tilt_speed - 50
+        if self.measured_rates:
+            # The harness sweep's frame is narrower (in motor units) than the
+            # real camera's, so reproduce the measured *picture* speed: frames
+            # per second for this command and zoom, in this geometry's units.
+            pan_span, tilt_span = _harness_geometry().image_axis_motor_units(self.pose)
+            state.pan -= speed_model.picture_speed("pan", pan_offset, state.zoom) * pan_span * seconds * self.rate_error[0]
+            state.tilt -= speed_model.picture_speed("tilt", tilt_offset, state.zoom) * tilt_span * seconds * self.rate_error[1]
+        else:
+            state.pan -= pan_offset / 49.0 * _PAN_UNITS_PER_SECOND * seconds
+            state.tilt -= tilt_offset / 49.0 * _TILT_UNITS_PER_SECOND * seconds
         state.zoom += (state.zoom_speed - 50) / 49.0 * _ZOOM_UNITS_PER_SECOND * seconds
         state.pan = max(0, min(0xFFFF, state.pan))
         state.tilt = max(0, min(0xFFFF, state.tilt))
@@ -444,8 +512,6 @@ class Scenario:
     warmup_steps: int = 2
     motion_easing_enabled: bool = False
     tracking_refinements_enabled: bool = False
-    safe_zone_tracking_enabled: bool = False
-    observation_delay_steps: int = 0
 
     @property
     def all_steps(self) -> tuple[tuple[WorldSubject, ...], ...]:
@@ -564,19 +630,22 @@ class _TrackIds:
 
 def _detector_snapshot(
     source: VideoSourceKey,
-    observations: Sequence[tuple[int, NormalizedRect, float, int]],
+    observations: Sequence[tuple],
     now: float,
 ) -> TrackingSnapshot:
+    """(track id, box, confidence, age[, body anchors]) per detection."""
+
     subjects = tuple(
         TrackedSubject(
-            track_id=track_id,
-            bounds=bounds.clamped(),
-            confidence=confidence,
+            track_id=item[0],
+            bounds=item[1].clamped(),
+            confidence=item[2],
             selected=False,
-            age_frames=age,
+            age_frames=item[3],
             last_seen_monotonic=now,
+            body=item[4] if len(item) > 4 else None,
         )
-        for track_id, bounds, confidence, age in observations
+        for item in observations
     )
     return TrackingSnapshot(
         source=source,
@@ -587,7 +656,10 @@ def _detector_snapshot(
     )
 
 
-def run_scenario(scenario: Scenario) -> ScenarioRecording:
+def run_scenario(
+    scenario: Scenario, *, decision_interval: float = DECISION_INTERVAL,
+    camera_factory=SimulatedPanasonic, observation_transform=None,
+) -> ScenarioRecording:
     """Drive the real supervisor through a scripted scene, step by step.
 
     `_cycle` is called directly instead of starting the worker thread: the
@@ -595,9 +667,11 @@ def run_scenario(scenario: Scenario) -> ScenarioRecording:
     machine-dependent.
     """
 
+    if not math.isfinite(decision_interval) or decision_interval <= 0:
+        raise ValueError("Decision interval must be positive and finite.")
     geometry = build_geometry()
     video = SimulatedVideo()
-    panasonic = SimulatedPanasonic(scenario.initial_pose)
+    panasonic = camera_factory(scenario.initial_pose)
     config = CameraTrackingConfig(enabled=True, scene_regions=stage_regions())
     config.automation.mode = scenario.mode
     config.automation.target_dwell_seconds = scenario.dwell_seconds
@@ -613,7 +687,6 @@ def run_scenario(scenario: Scenario) -> ScenarioRecording:
     ptz_ages = _DetectorAges()
     service.motion_easing_enabled = scenario.motion_easing_enabled
     service.tracking_refinements_enabled = scenario.tracking_refinements_enabled
-    service.safe_zone_tracking_enabled = scenario.safe_zone_tracking_enabled
     audience_ages = _DetectorAges()
     ptz_ids = _TrackIds()
     audience_ids = _TrackIds()
@@ -621,20 +694,23 @@ def run_scenario(scenario: Scenario) -> ScenarioRecording:
 
     def observe(subjects: Sequence[WorldSubject], pose: PtzMotorPose, now: float) -> None:
         view = ptz_view_box(geometry, pose)
-        ptz_visible: list[tuple[WorldSubject, NormalizedRect]] = []
+        ptz_visible: list[tuple[WorldSubject, NormalizedRect, BodyAnchors | None]] = []
         for subject in subjects:
             if not subject.seen_by_ptz:
                 continue
             image_rect = reference_rect_to_ptz_image(subject.rect, view)
             if _visible_fraction(image_rect) < MINIMUM_VISIBLE_FRACTION:
                 continue
-            ptz_visible.append((subject, image_rect.clamped()))
+            body = getattr(subject, "body", None)
+            # Body pose reports joints in the same image as the box.
+            image_body = None if body is None else body.between(subject.rect, image_rect)
+            ptz_visible.append((subject, image_rect.clamped(), image_body))
         ptz_age = ptz_ages.observe(item[0].name for item in ptz_visible)
         video.tracking.values[VideoSourceKey.PTZ] = _detector_snapshot(
             VideoSourceKey.PTZ,
             [
-                (ptz_ids.id_for(subject), rect, subject.confidence, ptz_age[subject.name])
-                for subject, rect in ptz_visible
+                (ptz_ids.id_for(subject), rect, subject.confidence, ptz_age[subject.name], body)
+                for subject, rect, body in ptz_visible
             ],
             now,
         )
@@ -648,6 +724,7 @@ def run_scenario(scenario: Scenario) -> ScenarioRecording:
                     subject.rect,
                     subject.confidence,
                     audience_age[subject.name],
+                    getattr(subject, "body", None),
                 )
                 for subject in wide
             ],
@@ -661,16 +738,15 @@ def run_scenario(scenario: Scenario) -> ScenarioRecording:
     if not armed:
         return recording
 
-    observations = []
     try:
         for index, subjects in enumerate(steps):
-            now = start + index * DECISION_INTERVAL
+            now = start + index * decision_interval
             if index:
-                panasonic.advance(DECISION_INTERVAL)
+                panasonic.advance(decision_interval)
             pose = panasonic.pose
-            observations.append((subjects, pose))
-            observed_subjects, observed_pose = observations[max(0,index-max(0,scenario.observation_delay_steps))]
-            observe(observed_subjects, observed_pose, now)
+            observe(subjects, pose, now)
+            if observation_transform is not None:
+                observation_transform(video, now, index)
             service._cycle(now)
             snapshot = service.snapshot()
             decision = snapshot.decision

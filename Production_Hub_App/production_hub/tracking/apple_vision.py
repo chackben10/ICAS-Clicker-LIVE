@@ -7,7 +7,7 @@ from math import hypot
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
 
-from production_hub.tracking.models import NormalizedRect, PersonCandidate
+from production_hub.tracking.models import BodyAnchors, NormalizedRect, PersonCandidate
 
 
 class VisionUnavailableError(RuntimeError):
@@ -90,9 +90,9 @@ class AppleVisionPersonDetector:
             poses = self._pose_observations(self._body_pose_request.results() or [])
             return merge_pose_envelopes(
                 candidates,
-                [envelope for envelope, _person in poses],
+                [(envelope, body) for envelope, body, _person in poses],
                 conservative=self.conservative_pose_merging,
-                standalone=[person for _envelope, person in poses],
+                standalone=[person for _envelope, _body, person in poses],
             )
 
     def _prepare_image(self, image: QImage) -> QImage:
@@ -143,15 +143,16 @@ class AppleVisionPersonDetector:
                 candidates.append(PersonCandidate(rectangle, confidence))
         return sorted(candidates, key=lambda item: (item.bounds.x, item.bounds.y))
 
-    def _pose_envelopes(self, observations: Sequence[object]) -> list[NormalizedRect]:
-        return [envelope for envelope, _person in self._pose_observations(observations)]
+    def _pose_envelopes(
+        self, observations: Sequence[object],
+    ) -> list[tuple[NormalizedRect, BodyAnchors]]:
+        return [(envelope, body) for envelope, body, _person in self._pose_observations(observations)]
 
     def _pose_observations(
         self,
         observations: Sequence[object],
-    ) -> list[tuple[NormalizedRect, bool]]:
-        """Pose envelopes, each with whether the pose alone is evidence of a person."""
-
+    ) -> list[tuple[NormalizedRect, BodyAnchors, bool]]:
+        """Pose envelopes with their body anchors, and whether the pose alone is evidence of a person."""
         group = getattr(
             self.Vision,
             "VNHumanBodyPoseObservationJointsGroupNameAll",
@@ -159,7 +160,7 @@ class AppleVisionPersonDetector:
         )
         if group is None:
             return []
-        envelopes: list[tuple[NormalizedRect, bool]] = []
+        envelopes: list[tuple[NormalizedRect, BodyAnchors, bool]] = []
         for observation in observations:
             try:
                 result = observation.recognizedPointsForGroupKey_error_(group, None)
@@ -191,7 +192,7 @@ class AppleVisionPersonDetector:
                     max(ys) - min(ys) + padding_y * 2.0,
                 ).clamped()
                 if envelope.area > 0:
-                    envelopes.append((envelope, pose_is_person(envelope, confidences, joints)))
+                    envelopes.append((envelope, body_anchors(joints), pose_is_person(envelope, confidences, joints)))
             except Exception:
                 # Pose enrichment is optional. Rectangle detection remains the
                 # fail-soft baseline on older macOS/Vision revisions.
@@ -245,6 +246,46 @@ def pose_is_person(
         if spread < POSE_ONLY_MINIMUM_ASPECT:
             return False
     return True
+
+
+_HEAD_JOINTS = (
+    "head_joint", "left_eye_joint", "right_eye_joint", "left_ear_joint", "right_ear_joint",
+)
+
+
+def body_anchors(joints: dict[str, tuple[float, float]]) -> BodyAnchors:
+    """Head, shoulders and hips from confident pose joints (top-left origin).
+
+    The head is the mean of whichever face joints were found (a turned head
+    often has only an ear). Its top is estimated from the head-to-neck
+    distance, so a raised hand above the head never counts as headroom.
+    """
+
+    def mean(names: Sequence[str]) -> tuple[float, float] | None:
+        points = [joints[name] for name in names if name in joints]
+        if not points:
+            return None
+        return (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
+
+    head = mean(_HEAD_JOINTS)
+    shoulders = mean(("left_shoulder_1_joint", "right_shoulder_1_joint"))
+    hips = mean(("left_upLeg_joint", "right_upLeg_joint")) or mean(("root",))
+    ankles = mean(("left_foot_joint", "right_foot_joint"))
+    neck = joints.get("neck_1_joint") or shoulders
+    head_top = None
+    if head is not None and neck is not None and neck[1] > head[1]:
+        head_top = head[1] - 0.75 * (neck[1] - head[1])
+    return BodyAnchors(
+        head_x=None if head is None else head[0],
+        head_y=None if head is None else head[1],
+        head_top=head_top,
+        shoulder_x=None if shoulders is None else shoulders[0],
+        shoulder_y=None if shoulders is None else shoulders[1],
+        hip_x=None if hips is None else hips[0],
+        hip_y=None if hips is None else hips[1],
+        ankle_x=None if ankles is None else ankles[0],
+        ankle_y=None if ankles is None else ankles[1],
+    )
 
 
 def _raised_hand_extension_points(
@@ -306,7 +347,7 @@ def _first_joint(
 
 def merge_pose_envelopes(
     candidates: Sequence[PersonCandidate],
-    envelopes: Sequence[NormalizedRect],
+    envelopes: Sequence[NormalizedRect | tuple[NormalizedRect, BodyAnchors]],
     *, conservative: bool = False,
     standalone: Sequence[bool] | None = None,
 ) -> list[PersonCandidate]:
@@ -319,39 +360,48 @@ def merge_pose_envelopes(
     tracking service remains the second, conservative false-positive filter.
     """
 
+    bodies = [item[1] if isinstance(item, tuple) else None for item in envelopes]
+    envelopes = [item[0] if isinstance(item, tuple) else item for item in envelopes]
     # `standalone[i]` False: the pose may enrich a matching rectangle but is
     # not, on its own, evidence of a person (see `pose_is_person`).
     allowed = list(standalone) if standalone is not None else [True] * len(envelopes)
     if conservative:
-        return _merge_supported_poses(candidates, envelopes, allowed)
-    merged = list(candidates)
-    for envelope, may_stand_alone in zip(envelopes, allowed):
-        if not merged:
-            if may_stand_alone:
-                merged.append(PersonCandidate(envelope, 0.50))
+        return _merge_supported_poses(candidates, envelopes, allowed, bodies)
+    # Match against the original rectangles, globally, before expanding any
+    # bounds. Expanding during nearest-neighbour assignment made the first
+    # rectangle absorb neighbouring poses and progressively grow across people.
+    pairs = []
+    for candidate_index, candidate in enumerate(candidates):
+        for pose_index, envelope in enumerate(envelopes):
+            overlap = candidate.bounds.intersection_over_union(envelope)
+            if overlap >= 0.10:
+                pairs.append((overlap, candidate_index, pose_index))
+    matches = {}
+    used_poses = set()
+    for _score, candidate_index, pose_index in sorted(pairs, reverse=True):
+        if candidate_index not in matches and pose_index not in used_poses:
+            matches[candidate_index] = pose_index
+            used_poses.add(pose_index)
+    merged = []
+    for index, candidate in enumerate(candidates):
+        if index not in matches:
+            merged.append(candidate)
             continue
-        distances = [item.bounds.center_distance(envelope) for item in merged]
-        index = min(range(len(merged)), key=distances.__getitem__)
-        candidate = merged[index]
-        diagonal = (candidate.bounds.width**2 + candidate.bounds.height**2) ** 0.5
-        if distances[index] > max(0.12, diagonal * 0.9):
-            if may_stand_alone:
-                merged.append(PersonCandidate(envelope, 0.50))
-            continue
+        envelope = envelopes[matches[index]]
         left = min(candidate.bounds.x, envelope.x)
         top = min(candidate.bounds.y, envelope.y)
-        right = max(
-            candidate.bounds.x + candidate.bounds.width,
-            envelope.x + envelope.width,
-        )
-        bottom = max(
-            candidate.bounds.y + candidate.bounds.height,
-            envelope.y + envelope.height,
-        )
-        merged[index] = PersonCandidate(
-            NormalizedRect(left, top, right - left, bottom - top).clamped(),
+        right = max(candidate.bounds.x + candidate.bounds.width,
+                    envelope.x + envelope.width)
+        bottom = max(candidate.bounds.y + candidate.bounds.height,
+                     envelope.y + envelope.height)
+        merged.append(PersonCandidate(
+            NormalizedRect(left, top, right-left, bottom-top).clamped(),
             candidate.confidence,
-        )
+            bodies[matches[index]],
+        ))
+    merged.extend(PersonCandidate(envelope, 0.50, bodies[index])
+                  for index, envelope in enumerate(envelopes)
+                  if index not in used_poses and allowed[index])
     return sorted(merged, key=lambda item: (item.bounds.x, item.bounds.y))
 
 
@@ -361,7 +411,8 @@ def _intersection_fraction(a: NormalizedRect, b: NormalizedRect) -> float:
     return width*height / max(1e-9, min(a.area,b.area))
 
 
-def _merge_supported_poses(candidates, envelopes, allowed=None) -> list[PersonCandidate]:
+def _merge_supported_poses(candidates, envelopes, allowed=None, bodies=None) -> list[PersonCandidate]:
+    bodies = bodies if bodies is not None else [None] * len(envelopes)
     # Vision can return both a torso rectangle and a larger rectangle for the
     # same person. Do not let these seed two locks at arm time.
     rectangles: list[PersonCandidate] = []
@@ -402,7 +453,7 @@ def _merge_supported_poses(candidates, envelopes, allowed=None) -> list[PersonCa
         merged[i] = PersonCandidate(NormalizedRect(
             left, top, max(b.x+b.width,pose.x+pose.width)-left,
             max(b.y+b.height,pose.y+pose.height)-top,
-        ).clamped(), candidate.confidence)
+        ).clamped(), candidate.confidence, bodies[j])
     for j, pose in enumerate(envelopes):
         if j in used_poses:
             continue
@@ -415,5 +466,5 @@ def _merge_supported_poses(candidates, envelopes, allowed=None) -> list[PersonCa
             continue
         if any(_intersection_fraction(pose,c.bounds) > .75 for c in merged):
             continue
-        merged.append(PersonCandidate(pose,.50))
+        merged.append(PersonCandidate(pose,.50,bodies[j]))
     return sorted(merged, key=lambda c: (c.bounds.x,c.bounds.y))

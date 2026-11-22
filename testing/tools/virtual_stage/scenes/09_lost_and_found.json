@@ -1,0 +1,121 @@
+{
+ "name": "Leaves through the door, comes back far away",
+ "description": "The speaker walks out the left door and returns from the right one, ending small in a wide shot. Watch how wide the lens goes and how it settles.",
+ "duration": 60,
+ "arm_at": 2.0,
+ "camera": {
+  "frame": "speaker",
+  "occupancy": 0.7
+ },
+ "people": [
+  {
+   "id": "speaker",
+   "actor": "gray_jacket",
+   "role": "target",
+   "at": [
+    -1.0,
+    -1.4
+   ],
+   "script": [
+    {
+     "wait": 5
+    },
+    {
+     "walk": [
+      [
+       -3.0,
+       -2.6
+      ],
+      [
+       -3.9,
+       -3.4
+      ]
+     ],
+     "speed": 1.0
+    },
+    {
+     "visible": false,
+     "wait": 8
+    },
+    {
+     "at": [
+      3.9,
+      -3.4
+     ],
+     "visible": true,
+     "wait": 0.5
+    },
+    {
+     "walk": [
+      [
+       3.0,
+       -2.4
+      ],
+      [
+       2.2,
+       -1.3
+      ]
+     ],
+     "speed": 0.9
+    },
+    {
+     "wait": 25
+    }
+   ]
+  },
+  {
+   "id": "c1",
+   "actor": "congregant_0",
+   "seat": [
+    "L",
+    1,
+    0.55
+   ]
+  },
+  {
+   "id": "c2",
+   "actor": "congregant_1",
+   "seat": [
+    "R",
+    1,
+    0.3
+   ]
+  },
+  {
+   "id": "c3",
+   "actor": "congregant_2",
+   "seat": [
+    "L",
+    3,
+    0.25
+   ]
+  },
+  {
+   "id": "c4",
+   "actor": "congregant_3",
+   "seat": [
+    "R",
+    2,
+    0.7
+   ]
+  },
+  {
+   "id": "c5",
+   "actor": "congregant_4",
+   "seat": [
+    "L",
+    5,
+    0.75
+   ]
+  },
+  {
+   "id": "c6",
+   "actor": "congregant_5",
+   "seat": [
+    "R",
+    4,
+    0.45
+   ]
+  }
+ ]
+}
