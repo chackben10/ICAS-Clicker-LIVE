@@ -124,10 +124,10 @@ def _lectern_subject(box_bottom: float) -> TrackedSubject:
     )
 
 
-def _legs_hidden(box_bottom: float):
+def _legs_hidden(box_bottom: float, seconds: float = 3.0):
     legs = _LegsVisibility()
     hidden = None
-    for k in range(12):
+    for k in range(round(seconds * 12)):
         snapshot = TrackingSnapshot(source=VideoSourceKey.PTZ, subjects=(_lectern_subject(box_bottom),))
         hidden = legs.update(snapshot, 10.0 + k / 12)
     return hidden
@@ -137,6 +137,9 @@ def test_a_box_ending_at_the_hips_means_the_legs_are_hidden():
     # The detector's box stopped at the lectern (0.53) while the hips put
     # the feet at 0.97: the legs are hidden, so the preacher view.
     assert _legs_hidden(.53) is True
+    # Only once it has held: a long skirt ends the box at the hips too
+    # (live 2026-11-22), so one second of it is not a lectern.
+    assert _legs_hidden(.53, seconds=1.0) is False
     # The same person with the box reaching the feet shows their legs.
     assert _legs_hidden(.95) is False
 

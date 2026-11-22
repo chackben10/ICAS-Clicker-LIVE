@@ -768,7 +768,9 @@ class PtzAutomationService:
                 ptz_snapshot = self._stature.steady(ptz_snapshot, actual.zoom, now, podium=podium)
                 if podium:
                     # ... and only the framing stops at the lectern.
-                    ptz_snapshot = _cut_at_lectern(ptz_snapshot)
+                    ptz_snapshot = self._stature.steady_cut(
+                        _cut_at_lectern(ptz_snapshot), actual.zoom, now,
+                    )
             if self.tracking_refinements_enabled and not _BODY_BOXES_BEFORE_LOCK:
                 # Identity is decided on the detector's own boxes (what the
                 # lock's crossing checks were tuned on); framing and steering
@@ -1891,6 +1893,17 @@ _DEV_GROUP_MINIMUM_WIDTH = 0.66
 
 _LEGS_SWITCH_SECONDS = 0.6
 _LEGS_IN_FRAME = 0.95
+# Real Vision misses ankles a sari, a long coat or a skirt covers: standing
+# beside the lectern in full view, the ankle joint fell under the cut-off on
+# half the analyses, and for 5 s at a stretch once she stood still (live
+# 2026-11-22: gaps up to 5.2 s; at the lectern none for 30 s). Ankles seen
+# within MEMORY keep the legs visible; seen twice
+# within CONFIRM, leave the preacher view at once.
+_LEGS_ANKLE_MEMORY_SECONDS = 4.0
+_LEGS_ANKLE_CONFIRM_SECONDS = 1.0
+# "Hips seen but the box ends near them" is the evidence a long skirt fakes;
+# it must hold this long. Hips not seen at all keeps the short switch.
+_LEGS_SHORT_BOX_SECONDS = 2.5
 # Legs show when the full box reaches this far from the hips to the feet;
 # a music stand hiding the shins still counts as hidden (user design).
 _LEGS_REACH = 0.7
@@ -1919,6 +1932,8 @@ class _LegsVisibility:
         self._evidence: bool | None = None
         self._since = 0.0
         self._track: int | None = None
+        self._ankles_seen: list[float] = []
+        self._weak = False
 
     def update(self, snapshot: TrackingSnapshot, now: float) -> bool | None:
         subjects = [item for item in snapshot.subjects if item.extent is not None]
@@ -1927,10 +1942,20 @@ class _LegsVisibility:
         subject = subjects[0]
         if subject.track_id != self._track:
             self._track, self._hidden, self._evidence = subject.track_id, None, None
+            self._ankles_seen = []
         body = subject.body
         evidence: bool | None
+        weak = False
         feet = subject.bounds.y + subject.bounds.height
-        if body.ankle_y is not None and "ankle_y" not in body.estimated:
+        ankles_now = body.ankle_y is not None and "ankle_y" not in body.estimated
+        if ankles_now:
+            self._ankles_seen.append(now)
+        self._ankles_seen = [t for t in self._ankles_seen if now - t <= _LEGS_ANKLE_MEMORY_SECONDS]
+        if ankles_now and sum(now - t <= _LEGS_ANKLE_CONFIRM_SECONDS for t in self._ankles_seen) >= 2:
+            # Feet confirmed: no lectern hides them.
+            self._evidence, self._since, self._hidden = False, now, False
+            return False
+        if ankles_now or len(self._ankles_seen) >= 2:
             evidence = False
         elif body.hip_y is not None and "hip_y" not in body.estimated:
             # Hips seen and the feet they imply inside the frame: the legs
@@ -1945,6 +1970,7 @@ class _LegsVisibility:
             else:
                 reach = subject.extent.y + subject.extent.height
                 evidence = reach < body.hip_y + _LEGS_REACH * (feet - body.hip_y)
+                weak = evidence
         elif (
             body.head_top is not None
             and "head_top" not in body.estimated
@@ -1956,9 +1982,16 @@ class _LegsVisibility:
         if evidence is None:
             return self._hidden
         if evidence != self._evidence:
-            self._evidence, self._since = evidence, now
+            self._evidence, self._since, self._weak = evidence, now, weak
+        # Strong evidence anywhere in a run makes the run strong.
+        self._weak = self._weak and weak
+        hold = _LEGS_SHORT_BOX_SECONDS if evidence and self._weak else _LEGS_SWITCH_SECONDS
+        if self._hidden is None and evidence and self._weak:
+            # Arming on a short box alone: start from legs visible and let
+            # the evidence prove the lectern.
+            self._hidden = False
         if self._hidden is None or (
-            evidence != self._hidden and now - self._since >= _LEGS_SWITCH_SECONDS
+            evidence != self._hidden and now - self._since >= hold
         ):
             self._hidden = evidence
         return self._hidden
@@ -2008,6 +2041,33 @@ class _StatureMemory:
                 subjects.append(subject)
                 continue
             height = sorted(value for _, value in readings)[len(readings) // 2] / span
+            bounds = subject.bounds
+            subjects.append(replace(subject, bounds=NormalizedRect(bounds.x, bounds.y, bounds.width, height)))
+        return replace(snapshot, subjects=tuple(subjects))
+
+    def steady_cut(self, snapshot: TrackingSnapshot, zoom: float, now: float) -> TrackingSnapshot:
+        """The preacher view's box, head top to the lectern, held steady.
+
+        The cut is where the person is last visible, so one analysis that
+        finds the ankles reads twice as tall as the next: the shot zoomed
+        and tilted on every such flicker (live 2026-11-22). A taller reading
+        is only a glimpse below the lectern: the lower third of the last
+        WINDOW, in camera angle like the stature, holds even when every other
+        analysis finds the feet.
+        """
+
+        span = speed_model.frame_units("tilt", zoom)
+        if span <= 0:
+            return snapshot
+        subjects = []
+        for subject in snapshot.subjects:
+            if subject.extent is None or subject.body is None:
+                subjects.append(subject)
+                continue
+            readings = self._readings.setdefault(-1 - subject.track_id, [])
+            readings.append((now, subject.bounds.height * span))
+            readings[:] = [item for item in readings if item[0] >= now - _STATURE_WINDOW_SECONDS]
+            height = sorted(value for _, value in readings)[len(readings) // 3] / span
             bounds = subject.bounds
             subjects.append(replace(subject, bounds=NormalizedRect(bounds.x, bounds.y, bounds.width, height)))
         return replace(snapshot, subjects=tuple(subjects))
