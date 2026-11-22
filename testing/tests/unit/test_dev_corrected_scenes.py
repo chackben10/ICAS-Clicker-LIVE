@@ -72,8 +72,9 @@ def test_hips_with_the_feet_below_the_frame_say_nothing_about_the_legs():
     assert _LegsVisibility().update(_legs(.45, bottom=.73), 10.0) is False
     assert _LegsVisibility().update(_legs(.63, ankle_y=.92), 10.0) is False
     # The same hips with the box ending well short of those feet: something
-    # hides the legs (2026-11-02, the lectern in virtual P).
-    assert _LegsVisibility().update(_legs(.45), 10.0) is True
+    # hides the legs (2026-11-02, the lectern in virtual P), once it holds.
+    legs = _LegsVisibility()
+    assert [legs.update(_legs(.45), 10.0 + k / 12) for k in range(36)][-1] is True
 
 
 def test_a_person_revealed_under_the_same_head_keeps_their_id():
