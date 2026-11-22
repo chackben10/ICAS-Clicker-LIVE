@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock
@@ -5,6 +6,44 @@ from unittest.mock import MagicMock
 from production_hub.app.bootstrap import build_context
 from production_hub.integrations.stream_deck import StreamDeckService
 from production_hub.ui.pages.stream_deck_page import StreamDeckPage
+
+
+def test_export_saves_new_buttons_and_includes_layout_without_running_cues(qtbot, monkeypatch, tmp_path) -> None:
+    from PySide6.QtWidgets import QFileDialog
+    context = build_context(tmp_path / 'hub')
+    try:
+        context.endpoint_executor.execute = MagicMock(side_effect=AssertionError('Export ran a cue'))
+        page = StreamDeckPage(context)
+        qtbot.addWidget(page)
+        for slot, endpoint in [(34, 'previous_slide'), (35, 'next_slide')]:
+            page.select_slot(slot)
+            page.command.setCurrentIndex(page.command.findData('endpoint:' + endpoint))
+        destination = tmp_path / 'export'
+        monkeypatch.setattr(QFileDialog, 'getExistingDirectory', lambda *args: str(destination))
+        page.export()
+        saved = StreamDeckService(context.paths).snapshot()
+        assert saved['slots'][34]['command'] == 'endpoint:previous_slide'
+        assert saved['slots'][35]['command'] == 'endpoint:next_slide'
+        assert json.loads((destination / 'stream_deck.json').read_text()) == saved
+        assert (destination / 'ProductionHub-PlusXL.streamDeckProfile').is_file()
+        assert not context.endpoint_executor.execute.called
+        # A rejected save must not produce a misleading successful export.
+        context.stream_deck.update({'revision': saved['revision'], 'selections': {'macro': 'Sunday'}})
+        rejected = tmp_path / 'rejected'
+        monkeypatch.setattr(QFileDialog, 'getExistingDirectory', lambda *args: str(rejected))
+        page.export()
+        assert 'Reload' in page.status.text()
+        assert not rejected.exists()
+        assert json.loads((destination / 'stream_deck.json').read_text()) == saved
+        page.reload()
+        page.inputs.setPlainText('[]')
+        page.export()
+        assert not rejected.exists()
+        monkeypatch.setattr(QFileDialog, 'getExistingDirectory', lambda *args: '')
+        page.export()
+        assert context.stream_deck.snapshot()['revision'] == saved['revision'] + 1
+    finally:
+        context.video.shutdown()
 
 
 def test_editor_applies_swaps_and_persists_without_live_actions(qtbot) -> None:

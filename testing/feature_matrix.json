@@ -366,6 +366,7 @@
     },
     "stream_deck_controls": {
       "tests": [
+        "testing/tests/desktop/test_stream_deck_editor.py::test_export_saves_new_buttons_and_includes_layout_without_running_cues",
         "testing/tests/unit/test_stream_deck.py::test_stream_deck_plugin_operator_workflows",
         "testing/tests/unit/test_stream_deck.py::test_stream_deck_setup_export_contains_all_keys_dials_and_offline_assets",
         "testing/tests/unit/test_stream_deck.py::test_shipped_plugin_handles_elgato_registration_key_and_strip_events",
@@ -392,6 +393,7 @@
         "legacy_hub_input_compatibility",
         "layout_editor",
         "export_setup",
+        "export_saves_layout_and_backup",
         "clear_music_home_key",
         "unused_dials",
         "displayed_dial_selection_runs_cue",

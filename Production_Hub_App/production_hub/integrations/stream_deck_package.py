@@ -45,11 +45,13 @@ def profile_bytes() -> bytes:
     return buffer.getvalue()
 
 
-def export_setup(destination: Path, *, port: int = 1337) -> tuple[Path, Path]:
+def export_setup(destination: Path, *, port: int = 1337, layout: dict | None = None) -> tuple[Path, Path]:
     source = plugin_source()
     if not (source / 'manifest.json').is_file():
         raise FileNotFoundError('The Stream Deck plugin assets are missing from this Hub build')
     destination.mkdir(parents=True, exist_ok=True)
+    if layout is not None:
+        (destination / 'stream_deck.json').write_text(json.dumps(layout, indent=2), encoding='utf-8')
     profile = profile_bytes()
     profile_path = destination / 'ProductionHub-PlusXL.streamDeckProfile'
     profile_path.write_bytes(profile)

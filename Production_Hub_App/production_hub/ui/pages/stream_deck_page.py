@@ -177,7 +177,8 @@ class StreamDeckPage(QWidget):
             '2. Click Export setup above. Open ProductionHub.streamDeckPlugin in Elgato, then accept the Production Hub + XL profile.\n'
             '3. If the profile is missing, import ProductionHub-PlusXL.streamDeckProfile from Elgato Preferences → Profiles.\n'
             '4. Select the Production Hub + XL profile. Keep Production Hub running on this Mac.\n'
-            '5. Edit keys, dial assignments, choices and colors here, then click Apply layout. No plugin reinstall is needed for layout edits.\n'
+            '5. Edit keys, dial assignments, choices and colors here, then click Apply layout. Changes appear automatically. No export or plugin reinstall is needed.\n'
+            'Export setup also saves your edits and includes stream_deck.json as a layout backup. The Elgato profile contains the slot bindings, while Hub stores your button assignments.\n'
             '6. If Hub uses an access token, enter it in the plugin Connection Settings. Export again if the Hub port changes.\n'
             'Logo and macro source names are managed in Input Lists. Status on the deck shows connection problems.\n'
             + ('The live input monitor and input-test mode above are development tools. Turn test mode off to send live cues.' if self.development_mode else 'Cue and Clear buttons perform live actions. Hardware rehearsal and input diagnostics are available in Production Hub Dev.')
@@ -311,9 +312,9 @@ class StreamDeckPage(QWidget):
         self.select_slot(0)
         self.status.setText('Default layout preview. Apply to save it.')
 
-    def apply(self) -> None:
+    def apply(self) -> bool:
         if not self.capture_slot():
-            return
+            return False
         try:
             self.draft = self.context.stream_deck.update({
                 'revision': self.draft['revision'], 'slots': self.draft['slots'], 'dials': self.draft['dials'],
@@ -321,15 +322,19 @@ class StreamDeckPage(QWidget):
                 'selections': {key:combo.currentData() for key,combo in self.choices.items()},
             })
             self.status.setText('Layout saved. The deck applies it on Home after the current press finishes.')
+            return True
         except (ValueError, TypeError) as exc:
             self.status.setText(str(exc))
+            return False
 
     def export(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, 'Export Stream Deck setup')
         if folder:
+            if not self.apply():
+                return
             try:
-                export_setup(Path(folder), port=self.context.config.api.port)
-                self.status.setText(f'Setup exported to {folder}. Open ProductionHub.streamDeckPlugin and accept the + XL profile.')
+                export_setup(Path(folder), port=self.context.config.api.port, layout=self.draft)
+                self.status.setText(f'Layout saved and setup exported to {folder}, including stream_deck.json. This deck updates automatically; reinstall only for initial setup.')
             except OSError as exc:
                 self.status.setText(str(exc))
 
