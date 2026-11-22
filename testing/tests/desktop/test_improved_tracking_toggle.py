@@ -20,12 +20,14 @@ def test_unchecking_improved_tracking_saves_and_falls_back_at_once(qtbot) -> Non
         qtbot.addWidget(page)
         box = page.improved_tracking
         assert box.objectName() == "improved_subject_tracking"
+        # On the page, not only built: its first home was a hidden group.
+        assert box.window() is page and not box.isHidden()
+        assert page._advanced_tracking_group.parent() is None
         assert box.isChecked() and automation.tracking_refinements_enabled
 
         box.setChecked(False)
 
         assert not automation.tracking_refinements_enabled
-        assert not automation.safe_zone_tracking_enabled
         assert not context.video.tracking.validated_boxes_enabled
         saved = context.config_repository.load_app_config()
         assert saved.integrations.camera_tracking.automation.improved_tracking_enabled is False

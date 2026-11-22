@@ -2125,15 +2125,6 @@ class CameraControlPage(QWidget):
         controls.addWidget(self.tracking_ptz)
         controls.addWidget(QLabel("Analysis rate"))
         controls.addWidget(self.tracking_rate)
-        self.improved_tracking = QCheckBox("Improved subject tracking")
-        self.improved_tracking.setObjectName("improved_subject_tracking")
-        self.improved_tracking.setToolTip(
-            "Smoother pursuit, controlled zoom-out for fast movers, steadier headroom, "
-            "a calm hold while the subject stands still, and stricter identity. "
-            "Turn off to return to the earlier tracking immediately."
-        )
-        self.improved_tracking.setChecked(config.automation.improved_tracking_enabled)
-        controls.addWidget(self.improved_tracking)
         controls.addStretch()
         layout.addLayout(controls)
 
@@ -2163,7 +2154,6 @@ class CameraControlPage(QWidget):
         self.tracking_audience.toggled.connect(self.update_tracking_config)
         self.tracking_ptz.toggled.connect(self.update_tracking_config)
         self.tracking_rate.currentIndexChanged.connect(self.update_tracking_config)
-        self.improved_tracking.toggled.connect(self.update_tracking_config)
         return group
 
     def ptz_automation_group(self) -> QGroupBox:
@@ -2180,6 +2170,20 @@ class CameraControlPage(QWidget):
         self.automation_mode.addItem("Off", "off")
         self.automation_mode.addItem("Subject Tracking", "subject")
         controls.addWidget(self.automation_mode)
+        # Here, beside Mode, so an operator can fall back mid-service: the
+        # person-detection group it used to sit in is not on the page.
+        self.improved_tracking = QCheckBox("Improved subject tracking")
+        self.improved_tracking.setObjectName("improved_subject_tracking")
+        self.improved_tracking.setToolTip(
+            "Smoother pursuit, controlled zoom-out for fast movers, steadier headroom, "
+            "a calm hold while the subject stands still, and stricter identity. "
+            "Turn off to return to the earlier tracking immediately."
+        )
+        self.improved_tracking.setChecked(
+            self.context.config.integrations.camera_tracking.automation.improved_tracking_enabled
+        )
+        self.improved_tracking.toggled.connect(self.update_tracking_config)
+        controls.addWidget(self.improved_tracking)
         controls.addStretch()
         layout.addLayout(controls)
         self.automation_summary = QLabel("Off · manual camera control")

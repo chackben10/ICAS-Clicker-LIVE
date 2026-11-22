@@ -446,6 +446,7 @@
     "desktop_controls": {
       "tests": [
         "testing/tests/desktop/test_desktop_inventory.py::test_actionable_qt_controls_are_identifiable_and_connected",
+        "testing/tests/desktop/test_improved_tracking_toggle.py::test_unchecking_improved_tracking_saves_and_falls_back_at_once",
         "testing/tests/desktop/test_stream_deck_editor.py::test_editor_applies_swaps_and_persists_without_live_actions"
       ],
       "discovery": "QAbstractButton and QAction instances"
