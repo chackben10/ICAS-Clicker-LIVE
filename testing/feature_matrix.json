@@ -389,6 +389,7 @@
         "focus_seconds",
         "navigation",
         "offline_reconnect",
+        "legacy_hub_input_compatibility",
         "layout_editor",
         "export_setup",
         "clear_music_home_key",

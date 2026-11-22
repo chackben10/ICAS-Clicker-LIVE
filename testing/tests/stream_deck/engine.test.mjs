@@ -10,7 +10,7 @@ function fixture() {
         dials: ['service_logo', 'testimony_logo', 'macro', 'focus', 'playlist', 'status'],
         selections: { service_logo: 'logo-1', testimony_logo: 'logo-2', macro: 'Worship', playlist: 'Pads' },
     };
-    const state = { config, autoShow: false, clicker: true, focus: { enabled: true, debounceSeconds: 10 }, tracking: { enabled: false, requested: false } };
+    const state = { config, inputMonitoring: true, autoShow: false, clicker: true, focus: { enabled: true, debounceSeconds: 10 }, tracking: { enabled: false, requested: false } };
     const responses = {
         '/api/stream-deck/state': state,
         '/service_logos': { items: [{ uuid: 'logo-1', name: 'Sunday' }, { uuid: 'logo-2', name: 'Testimony' }] },
@@ -514,4 +514,28 @@ test('production input uses live actions without developer telemetry or stale te
     assert.equal(deck.testMode,false);
     assert.deepEqual(calls.filter(([,payload])=>payload!==undefined),[['/preset',{preset:'camera'}]]);
     assert.ok(!calls.some(([path])=>path.includes('/input')));
+});
+
+test('older Hub without input monitoring supports keys, dial push, rotation and touch', async () => {
+    const {deck,state,config,request,calls} = fixture();
+    delete state.inputMonitoring;
+    delete state.testMode;
+    config.slots[0] = {command:'camera',label:'Camera'};
+    await deck.refresh();
+    deck.testMode = true;
+    const legacyRequest = async (route, payload) => {
+        if (route.startsWith('/api/stream-deck/input')) throw new Error('404: legacy Hub has no input receipt API');
+        return request(route, payload);
+    };
+    calls.length = 0;
+    await handleDeckInput(deck,legacyRequest,{controller:'Keypad',slot:0},'keyDown');
+    assert.equal(deck.testMode,false);
+    assert.deepEqual(calls.filter(([,payload])=>payload!==undefined),[['/preset',{preset:'camera'}]]);
+    await handleDeckInput(deck,legacyRequest,{controller:'Encoder',slot:3},'dialRotate',{ticks:2});
+    assert.equal(deck.preview.focus,11);
+    await handleDeckInput(deck,legacyRequest,{controller:'Encoder',slot:3},'dialDown');
+    assert.ok(calls.some(([route,payload])=>route==='/presentation-focus-time'&&payload?.debounceSeconds===11));
+    await handleDeckInput(deck,legacyRequest,{controller:'Encoder',slot:0},'touchTap');
+    assert.equal(deck.page,'service_picker');
+    assert.ok(!calls.some(([route])=>route.startsWith('/api/stream-deck/input')));
 });

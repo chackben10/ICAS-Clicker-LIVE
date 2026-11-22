@@ -8,7 +8,9 @@ export async function handleDeckInput(deck, request, action, type, payload = {},
     const cell = action.controller === 'Keypad' ? deck.cells()[action.slot] : null;
     const command = cell?.command || deck.dialCommand(action.slot) || 'blank';
     const label = cell?.label || (command === 'blank' ? 'Unused' : command.replaceAll('_',' '));
-    if (deck.state?.inputMonitoring === false) {
+    // Older Hub releases have no input-receipt API. Monitoring is an explicit
+    // development capability, so absent flags must use the normal cue routes.
+    if (deck.state?.inputMonitoring !== true) {
         deck.testMode = false;
         if (type === 'keyDown') await deck.press(action.slot);
         if (type === 'dialRotate') await deck.rotate(action.slot,payload.ticks);
