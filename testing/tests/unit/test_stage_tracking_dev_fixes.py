@@ -1,3 +1,4 @@
+import pytest
 from production_hub.tracking.apple_vision import merge_pose_envelopes
 from production_hub.tracking.models import NormalizedRect, PersonCandidate
 
@@ -106,7 +107,9 @@ def test_analysis_preserves_capture_time_separately_from_completion(monkeypatch)
     tracking._analyze(VideoSourceKey.PTZ,7,QImage(10,10,QImage.Format.Format_RGB32),detector,
                       captured_monotonic=99.8)
     result=tracking.snapshot(VideoSourceKey.PTZ)
-    assert result.frame_captured_monotonic==99.8
+    # The camera saw the scene before it arrived (measured live, 2026-11-22).
+    from production_hub.tracking.service import PTZ_FRAME_LATENCY
+    assert result.frame_captured_monotonic==pytest.approx(99.8-PTZ_FRAME_LATENCY)
     assert result.last_analysis_monotonic==100.2
     assert result.subjects[0].last_seen_monotonic==100.2
 
