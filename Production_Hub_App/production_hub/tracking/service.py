@@ -27,6 +27,15 @@ from production_hub.video.models import VideoSourceKey
 
 # Upper bound for any analysis rate, configured or requested.
 MAXIMUM_ANALYSIS_FPS = 12.0
+# How long before Production Hub receives a PTZ frame the camera saw it.
+# Measured live (2026-11-22, both runs): a still speaker's place in the
+# picture matched the camera's reported pan only with each frame taken as
+# 0.14-0.39 s (median 0.25 s) older than its arrival, relative to the pose
+# reports. Stamped at arrival, the improved tracking credited the camera's
+# own motion to the speaker, chased it, and swung 0.4 of the frame either
+# way at a tight zoom ("it oscillates way too much"). The capture stamp is
+# when the camera saw the scene.
+PTZ_FRAME_LATENCY = 0.25
 
 class PersonDetector(Protocol):
     backend_name: str
@@ -333,7 +342,9 @@ class PersonTrackingService:
             snapshot.raw_candidates = len(detected)
             snapshot.suppressed_candidates = len(detected) - len(candidates)
             snapshot.active_region_names = tuple(region.name for region in active_regions)
-            snapshot.frame_captured_monotonic = captured_monotonic if captured_monotonic is not None else started
+            snapshot.frame_captured_monotonic = (
+                captured_monotonic if captured_monotonic is not None else started
+            ) - (PTZ_FRAME_LATENCY if source == VideoSourceKey.PTZ else 0.0)
             snapshot.last_analysis_monotonic = completed
             snapshot.last_error = ""
             self._last_sequences[source] = sequence
