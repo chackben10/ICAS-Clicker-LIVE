@@ -55,23 +55,23 @@ def test_editor_applies_swaps_and_persists_without_live_actions(qtbot) -> None:
             qtbot.addWidget(page)
             assert len(page.keys) == 36
             assert page.command.currentData() == 'stream_beginning'
-            page.select_slot(21)
-            assert page.command.currentData() == 'tracking'
-            page.label.setText('Follow Speaker')
+            page.select_slot(20)
+            assert page.command.currentData() == 'focus'
+            page.label.setText('Sermon Focus')
             assert page.capture_slot()
             page.swap_target.setValue(25)
             page.swap()
             page.apply()
             saved = StreamDeckService(context.paths).snapshot()
-            assert saved['slots'][24]['label'] == 'Follow Speaker'
-            assert saved['slots'][24]['command'] == 'tracking'
-            assert saved['slots'][21]['command'] == 'blank'
+            assert saved['slots'][24]['label'] == 'Sermon Focus'
+            assert saved['slots'][24]['command'] == 'focus'
+            assert saved['slots'][20]['command'] == 'blank'
             assert not context.endpoint_executor.execute.called
             page.reset()
-            assert page.draft['slots'][21]['command'] == 'tracking'
-            assert context.stream_deck.snapshot()['slots'][24]['command'] == 'tracking'
+            assert page.draft['slots'][20]['command'] == 'focus'
+            assert context.stream_deck.snapshot()['slots'][24]['command'] == 'focus'
             page.reload()
-            assert page.draft['slots'][24]['command'] == 'tracking'
+            assert page.draft['slots'][24]['command'] == 'focus'
         finally:
             context.video.shutdown()
 

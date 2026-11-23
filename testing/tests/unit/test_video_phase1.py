@@ -20,7 +20,6 @@ from production_hub.video.frame_broker import LatestFrameBroker
 from production_hub.video.local_camera_source import LocalCameraVideoSource
 from production_hub.video.models import VideoSourceKey, VideoSourceState
 from production_hub.video.ndi_source import AudienceNDISource, NDISourceSettings, NDIVideoSource
-from production_hub.video.recording import DiagnosticRecorder, ReplayVideoSource
 from production_hub.video.service import VideoService
 from production_hub.ui.pages.camera_control_page import CameraControlPage
 
@@ -178,57 +177,6 @@ class VideoPhaseOneTests(unittest.TestCase):
             page.close()
             context.video.shutdown()
 
-    def test_recording_controls_enable_once_video_services_start(self) -> None:
-        # The diagnostics group is built before the lazy video start, when the
-        # recorder does not exist yet. The buttons must not stay disabled.
-        with TemporaryDirectory() as directory:
-            context = build_context(Path(directory))
-            context.config.integrations.video.audience_auto_connect = False
-            context.config.integrations.video.ptz_auto_connect = False
-            page = CameraControlPage(context)
-            self.assertFalse(context.video.qt_initialized)
-            self.assertFalse(page.record_button.isEnabled())
-            self.assertTrue(page.recording_unavailable_label.isHidden())
-
-            page._ensure_video_initialized()
-
-            self.assertTrue(context.video.recording_available)
-            self.assertTrue(page.record_button.isEnabled())
-            self.assertTrue(page.replay_button.isEnabled())
-            self.assertTrue(page.recording_unavailable_label.isHidden())
-            page.close()
-            context.video.shutdown()
-
-    def test_diagnostic_recorder_is_shown_only_in_production_hub_dev(self) -> None:
-        # Dev runs the source tree; the release is a frozen bundle. The
-        # improved-tracking setting is on in both, so it cannot tell them apart.
-        for source_run in (False, True):
-            with self.subTest(source_run=source_run), TemporaryDirectory() as directory, patch(
-                "production_hub.ui.pages.camera_control_page.running_from_source", return_value=source_run,
-            ):
-                context = build_context(Path(directory))
-                context.config.integrations.video.audience_auto_connect = False
-                context.config.integrations.video.ptz_auto_connect = False
-                page = CameraControlPage(context)
-                placed = page._advanced_diagnostics_group.parent() is not None
-                self.assertEqual(placed, source_run)
-                page.close()
-                context.video.shutdown()
-
-    def test_recording_unavailable_notice_appears_only_after_a_failed_start(self) -> None:
-        with TemporaryDirectory() as directory:
-            context = build_context(Path(directory))
-            context.config.integrations.video.audience_auto_connect = False
-            context.config.integrations.video.ptz_auto_connect = False
-            page = CameraControlPage(context)
-            with patch.object(context.video.recorder, "initialize_qt"):
-                page._ensure_video_initialized()
-            self.assertFalse(context.video.recording_available)
-            self.assertFalse(page.record_button.isEnabled())
-            self.assertFalse(page.recording_unavailable_label.isHidden())
-            page.close()
-            context.video.shutdown()
-
     def test_broker_retains_only_latest_frame_and_copies_snapshots(self) -> None:
         broker = LatestFrameBroker()
         first = broker.publish(VideoSourceKey.AUDIENCE, image("#101010"), frame_rate=30)
@@ -279,37 +227,6 @@ class VideoPhaseOneTests(unittest.TestCase):
         self.assertEqual(0, runtime.library.capture_calls)
         self.assertEqual(1, runtime.library.destroy_calls)
 
-    def test_diagnostic_recording_can_be_replayed(self) -> None:
-        with TemporaryDirectory() as directory:
-            broker = LatestFrameBroker()
-            recorder = DiagnosticRecorder(broker, Path(directory), frame_rate=8)
-            recorder.initialize_qt()
-            session = recorder.start((VideoSourceKey.AUDIENCE,))
-            for index in range(16):
-                broker.publish(VideoSourceKey.AUDIENCE, image(f"#{index + 1:02x}3050"), frame_rate=30)
-                APP.processEvents()
-                time.sleep(0.04)
-            recorder.stop(wait=True)
-
-            video_path = session / "audience.mp4"
-            self.assertEqual("", recorder.last_error)
-            self.assertTrue(video_path.is_file())
-            self.assertTrue((session / "manifest.json").is_file())
-
-            replay = ReplayVideoSource(broker)
-            replay.initialize_qt()
-            replay.start(video_path)
-            deadline = time.monotonic() + 3
-            while replay.running and time.monotonic() < deadline:
-                APP.processEvents()
-                time.sleep(0.02)
-            replay.stop()
-            packet = broker.frame(VideoSourceKey.REPLAY)
-            self.assertIsNotNone(packet)
-            self.assertEqual((320, 180), (packet.width, packet.height))
-            self.assertEqual(VideoSourceState.STOPPED, broker.snapshot(VideoSourceKey.REPLAY).state)
-
-
 if __name__ == "__main__":
     unittest.main()
 
@@ -328,51 +245,3 @@ def test_a_shared_capture_card_keeps_its_own_format() -> None:
 
     assert VideoConfig().match_device_capture_format is True
 
-
-def test_recorded_frames_are_stamped_by_arrival_time() -> None:
-    from production_hub.video.recording import _frame_slot
-
-    # 10 frames a second into a 30 fps recording keep their real spacing.
-    slots, next_slot = [], 0
-    for index in range(5):
-        slot = _frame_slot(index * 0.1, 30.0, next_slot)
-        slots.append(slot)
-        next_slot = slot + 1
-    assert slots == [0, 3, 6, 9, 12]
-    # A source faster than the recording drops frames instead of running ahead.
-    assert _frame_slot(0.01, 30.0, 1) == 1
-    assert _frame_slot(0.01, 30.0, 2) is None
-    # A late frame still lands after the last one written.
-    assert _frame_slot(0.0, 30.0, 4) is None and _frame_slot(0.12, 30.0, 4) == 4
-
-
-def test_a_slow_source_records_at_real_speed() -> None:
-    import shutil
-    import subprocess
-
-    import pytest
-
-    ffprobe = shutil.which("ffprobe") or ("/opt/homebrew/bin/ffprobe" if Path("/opt/homebrew/bin/ffprobe").exists() else None)
-    if ffprobe is None:
-        pytest.skip("ffprobe is needed to read the recorded duration")
-    with TemporaryDirectory() as directory:
-        broker = LatestFrameBroker()
-        recorder = DiagnosticRecorder(broker, Path(directory), frame_rate=30)
-        recorder.initialize_qt()
-        session = recorder.start((VideoSourceKey.AUDIENCE,))
-        started = time.monotonic()
-        for index in range(16):
-            broker.publish(VideoSourceKey.AUDIENCE, image(f"#{index + 1:02x}3050"), frame_rate=10)
-            deadline = time.monotonic() + 0.1
-            while time.monotonic() < deadline:
-                APP.processEvents()
-                time.sleep(0.005)
-        wall = time.monotonic() - started
-        recorder.stop(wait=True)
-        duration = float(subprocess.run(
-            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
-             str(session / "audience.mp4")],
-            check=True, capture_output=True, text=True,
-        ).stdout.strip())
-        # Index-based stamps made this 16/30 = 0.53 s long.
-        assert duration > 0.75 * (wall - 0.1)

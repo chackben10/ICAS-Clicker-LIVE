@@ -4,9 +4,10 @@ Production Hub is the macOS-first backend control plane for ICAS production remo
 It hosts the API used by the existing browser pages, persists configuration/state,
 and provides a desktop admin interface for setup, diagnostics, and health checks.
 
-Camera Control includes stage-gated person detection, calibrated shadow framing,
-and explicitly armed, bounded Panasonic PTZ tracking. See
-[`docs/PTZ_AUTOMATION_PHASE45.md`](docs/PTZ_AUTOMATION_PHASE45.md).
+Camera Control includes Camera Sync (Audience-to-PTZ calibration) and
+click-to-frame: click or drag on the Audience view and the Panasonic PTZ makes
+one calibrated absolute move. Automatic subject tracking was removed in
+November 2026.
 
 ## Install
 
@@ -65,64 +66,20 @@ After the first dependency install, you can usually rebuild with:
 python3 Production_Hub_App/scripts/build_macos_app.py --install
 ```
 
-### Production Hub Dev — the staging app
+### Trying a change before it reaches the installed app
 
-`Production Hub Dev` is the **staging application**. Every change is exercised
-there first, on the production machine and against the real cameras,
-ProPresenter, and NDI sources, and only promoted into the installed
-`Production Hub.app` once it has been shown to behave.
+There is no separate staging app (Production Hub Dev was removed with PTZ
+subject tracking in November 2026). A change is checked like this:
 
-Open **Production Hub Dev** from Applications. It runs this checkout's source
-in a Terminal window that shows the log; keep that
-window open while using Dev (closing it quits Dev). If the live app is open it
-offers to quit it first, because the two cannot run at the same time. They also
-share settings: a change made in Dev is a change to the live app's settings.
-
-The Applications entry is only a launcher; source edits need no reinstall.
-(Re)install it after moving the checkout or changing Python:
-
-```bash
-/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 Production_Hub_App/scripts/install_dev_app.py
-```
-
-From a terminal, the same thing is
-`/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 Production_Hub_App/main.py`.
-Use the python.org 3.12 framework Python: it has the app's requirements, and a
-plain `python3` may resolve to another install that does not.
-
-Or double-click `Launch Production Hub Dev.command` in the repository root.
-It opens Terminal and runs the same source entry point. Keep that Terminal
-window open while using Dev. Opening the generated `.build/dev/Production Hub
-Dev.app` directly only launches its Python runtime without the source entry
-point, so use the command file instead.
-
-On macOS that relaunches the GUI through `.build/dev/Production Hub Dev.app`, a
-small stable wrapper that loads the **live source tree** while supplying its own
-bundle identity (`org.icas.productionhub.dev`). Source edits change what it
-runs without changing what macOS thinks it is, so Accessibility, Input
-Monitoring, Camera, and local-network grants are given once to
-`Production Hub Dev` and survive every subsequent edit.
-
-Why it exists, and why it is kept:
-
-- **It is a separate application to macOS.** Its own bundle identifier means
-  its privacy grants are its own. Testing never disturbs the permissions the
-  installed release depends on, and a broken source tree cannot cost the
-  release its Camera access.
-- **No rebuild between edits.** It loads source directly, so the
-  edit-run-observe loop costs seconds rather than a full PyInstaller build.
-- **Close the installed desktop app before opening Dev.** The desktop apps
-  share a single-instance lock; changing the API port does not bypass it.
-
-Do **not** rebuild and reinstall `Production Hub.app` to try a change. That is
-what the staging app is for. Promote to the installed release only when the
-change is ready for a service:
-
-1. Exercise it in `Production Hub Dev` against the real rig.
-2. `python3 testing/run_end_to_end.py --mode quick` (the release gate; `--mode
-   fast` is the per-edit gate).
-3. `python3 Production_Hub_App/scripts/build_macos_app.py --install`.
-4. Restart before the next service, never during one.
+1. `python3 testing/run_end_to_end.py --mode fast` on every edit.
+2. To try it on the real rig, build a local bundle without installing it:
+   `python3 Production_Hub_App/scripts/build_macos_app.py --no-install`, then
+   open `Production_Hub_App/dist/Production Hub.app` when no service is
+   running. Quit the installed app first: the two share a single-instance lock
+   and the same settings.
+3. `python3 testing/run_end_to_end.py --mode quick` (the release gate).
+4. `python3 Production_Hub_App/scripts/build_macos_app.py --install`.
+5. Restart before the next service, never during one.
 
 Treat the installed `Production Hub.app` as production: it is what runs on a
 Sunday, and it should only ever be updated deliberately, between services.
@@ -210,8 +167,8 @@ The desktop UI includes:
 - Automations, with editable automation definition JSON and pause/resume
 - Integrations
 - Camera Control, including independent NDI/local inputs, bounded video
-  diagnostics, Apple Vision person-detection shadow mode, recording/replay,
-  Panasonic PTZ/lens controls, and presets
+  diagnostics, Camera Sync calibration, click-to-frame, Panasonic PTZ/lens
+  controls, and presets
 - Scoreboard, with native row editing, per-row score controls, queue controls,
   local action history, and undo
 - Remote Pages
@@ -316,8 +273,6 @@ Set `PRODUCTION_HUB_HOME` or pass `--data-dir` to override this. The app creates
 - `state/runtime_state.json`
 - `state/scoreboard.json`
 - `logs/production-hub-YYYY-MM-DD.log`
-- `recordings/YYYYMMDD-HHMMSS/audience.mp4`
-- `recordings/YYYYMMDD-HHMMSS/ptz.mp4`
 - `backups/automatic/`
 - `backups/manual/`
 
@@ -340,60 +295,19 @@ correct System Settings privacy page.
 
 Performance safeguards are intentional:
 
-- NDI receive, local frame conversion, recording, and replay run outside Qt's UI thread.
+- NDI receive and local frame conversion run outside Qt's UI thread.
 - Each source has a one-frame broker slot; stale work is replaced, never queued.
 - The full NDI stream is continuously drained while preview publication is capped.
-- Pixel copying and preview rendering suspend when Camera Control is hidden and
-  no diagnostic recording or explicitly active vision workflow needs frames;
-  source health and reconnection continue.
-- Person inference and Audience relocalization sleep on runtime activity events
-  when neither tracking nor calibration/review is actually in use. Persisted
-  enablement alone does not consume inference CPU.
-- Preview delivery is capped at 12 fps. Diagnostic recording defaults to 10 fps
-  and at most 1280 pixels wide through Qt Multimedia's bounded in-process
-  MPEG-4 encoder.
-- Diagnostic files are independent MP4 streams plus a small JSON manifest.
+- Pixel copying and preview rendering suspend when Camera Control and the
+  click-to-frame window are hidden; source health and reconnection continue.
+- Audience relocalization sleeps on runtime activity events when neither
+  calibration/review nor click-to-frame is in use.
+- Preview delivery is capped at 12 fps.
 - Video capture is stopped cleanly when Production Hub quits.
 
-## Phase 2 Scene Regions and Person Detection
+## Calibration, Curation, and Relocalization
 
-The scene-plane editor supports empty-room setup by letting an operator draw, name, enable,
-redraw, rename, and delete polygonal regions on the fixed Audience view. A
-large Scene Drawing Review window includes ten church-stage candidates and
-shows one selected drawing at a time by default; operators can compare all,
-hide individual drawings, or bulk-delete unwanted candidates. The built-in
-semantic types are Stage, Front of Stage, Altar, Podium, Audience, and Custom.
-Phase 3C stores polygons in approved calibration-reference coordinates and
-projects them into a drifted live Audience view. Both reference `points` and
-locked `livePoints` are published read-only at `GET /api/camera/regions`.
-The same popup can derive unlabeled structural-plane candidates from every
-simultaneous Audience/PTZ image in an approved sweep. Candidates must recur
-across PTZ poses and retain their view count, feature support, and confidence
-for operator review; semantic names are always assigned by the operator.
-
-Phase 2 also adds observation-only person detection through Apple's native
-Vision framework. A single worker analyzes only the newest frame for each
-enabled source, defaults to 4 fps per source and 960 pixels wide, and never
-accumulates an inference queue. Camera Control draws stable short-horizon
-subject IDs and lets an operator select or deselect people that are currently
-detected. A zero-person feed therefore leaves the explicitly named
-`Select All Detected` buttons disabled; region setup remains fully usable.
-These selections do not send Panasonic commands. See `docs/VIDEO_PHASE2.md`
-for the measured baseline and safety boundary. Read-only tracking snapshots
-are available at `GET /api/camera/tracking` and
-`GET /api/camera/tracking/{audience|ptz}` for future dashboards and automation
-observability.
-
-Camera work is done in the staging app. `python3 main.py` relaunches the GUI
-through `.build/dev/Production Hub Dev.app`, which loads the live source tree
-while supplying the bundle identity and privacy description macOS requires for
-Camera access. Grant Camera permission once to `Production Hub Dev`; source
-edits do not rebuild or change that identity, and the installed release keeps
-its own grants. See "Production Hub Dev — the staging app" above.
-
-## Phase 3 Calibration, Curation, Relocalization, and Scene Planes
-
-Camera Control now includes a large Tracking Marker Review popup. It loads the
+Camera Control includes a large Camera Sync Marker Review popup. It loads the
 latest accepted calibration without requiring live cameras, shows each unique
 Audience point beside its mapped PTZ point across eleven structural motor poses,
 and lets an operator select the same marker in either image. Markers can be

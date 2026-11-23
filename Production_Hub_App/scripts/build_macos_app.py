@@ -338,7 +338,7 @@ def finalize_bundle_icon(
     info["CFBundleIconName"] = "ProductionHub"
     info["NSHighResolutionCapable"] = True
     info["NSCameraUsageDescription"] = (
-        "Production Hub views the directly connected PTZ camera for framing diagnostics and future assisted tracking."
+        "Production Hub views the directly connected PTZ camera for Camera Sync and click-to-frame."
     )
     info["NSLocalNetworkUsageDescription"] = (
         "Production Hub receives the Audience Cam over NDI on the local production network."

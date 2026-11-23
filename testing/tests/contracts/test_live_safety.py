@@ -38,7 +38,7 @@ def test_recovery_snapshot_restores_files_and_is_removed_only_after_success(tmp_
     assert not recovery_path.exists()
 
 
-def test_privacy_safe_tracking_fixture_scenarios_are_deterministic() -> None:
+def test_privacy_safe_ndi_fixture_scenarios_are_deterministic() -> None:
     assert SINGLE_PERSON.is_file()
     assert TWO_PERSON.is_file()
     for scenario in ("single-person", "multi-person", "crossing", "dropout", "rapid-motion"):
@@ -82,7 +82,7 @@ def test_live_runner_cannot_bypass_required_quick_phases(mode: str, skip_flag: s
     assert "cannot skip browser or Swift validation" in result.stderr
 
 
-def test_zero_duration_soak_still_disarms_tracking_and_clears_audio(
+def test_zero_duration_soak_still_clears_audio(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -100,7 +100,6 @@ def test_zero_duration_soak_still_disarms_tracking_and_clears_audio(
     report = RunReport(mode="soak", output_dir=tmp_path)
 
     assert run_soak_phase(report, config, 0)
-    assert ("http://127.0.0.1:4000/api/camera/automation/configure", "POST") in calls
-    assert ("http://127.0.0.1:4000/api/camera/automation/disarm", "POST") in calls
+    assert not any("/api/camera/automation" in url for url, _method in calls)
     assert ("http://127.0.0.1:4000/audio/clear", "POST") in calls
     assert (tmp_path / "soak.json").is_file()

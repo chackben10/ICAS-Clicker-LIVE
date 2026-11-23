@@ -6,6 +6,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -15,11 +16,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from production_hub.app.dev_launcher import (
-    DEV_APP_NAME,
-    DEV_CHILD_ARGUMENT,
-    prepare_development_app,
-)
 from production_hub.core.config.models import AppConfig
 from production_hub.integrations.obs.service import ObsService
 from production_hub.integrations.panasonic_awp.service import PanasonicAwpService
@@ -307,7 +303,6 @@ class ApplicationLifecycle:
         self.initially_running = {
             "ProPresenter": self.is_running("ProPresenter"),
             "Production Hub": self.is_running("Production Hub"),
-            DEV_APP_NAME: self.is_running(DEV_APP_NAME),
         }
 
     @staticmethod
@@ -321,7 +316,7 @@ class ApplicationLifecycle:
 
     @staticmethod
     def _quit_script(app_name: str) -> str:
-        if app_name in {"Production Hub", DEV_APP_NAME}:
+        if app_name == "Production Hub":
             # The app intentionally stays resident when its window is closed.
             # Drive its own Quit action so MainWindow marks the close as a real
             # application shutdown before QApplication receives it.
@@ -396,23 +391,16 @@ end tell"""
             raise RuntimeError(f"Build did not produce {bundle}")
         return bundle
 
-    @staticmethod
-    def open_source_development_hub() -> Path:
-        """Launch live source through a stable TCC/code-signing identity."""
+    @classmethod
+    def open_test_build(cls) -> Path:
+        """Build this checkout as a local release bundle (never installed) and open it.
 
-        bundle = prepare_development_app(APP_ROOT)
-        subprocess.run(
-            [
-                "open",
-                "-n",
-                str(bundle),
-                "--args",
-                str(APP_ROOT / "main.py"),
-                DEV_CHILD_ARGUMENT,
-            ],
-            cwd=REPOSITORY_ROOT,
-            check=True,
-        )
+        Live tests run the real packaged app, with the release's own signing
+        identity, instead of the installed copy in /Applications.
+        """
+
+        bundle = cls.build_production_hub(sys.executable)
+        subprocess.run(["open", "-n", str(bundle)], cwd=REPOSITORY_ROOT, check=True)
         return bundle
 
 
@@ -636,7 +624,7 @@ async def restore_external_state(config: AppConfig, state: dict[str, Any]) -> li
             except Exception as exc:
                 errors.append(f"restore ProPresenter look: {exc}")
 
-    for neutral_path in ("/audio/clear", "/timer/stop-reset", "/api/camera/automation/disarm"):
+    for neutral_path in ("/audio/clear", "/timer/stop-reset"):
         try:
             await asyncio.to_thread(request, neutral_path, {}, "POST")
         except Exception as exc:

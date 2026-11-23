@@ -34,11 +34,7 @@ from production_hub.ui.pages.camera_control_page import (
     click_viewport_to_canvas_rect,
     crop_click_to_frame_image,
 )
-from production_hub.ui.main_window import (
-    TRACKING_INDICATOR_TIMEOUT_MS,
-    MainWindow,
-    TrackingStatusIndicator,
-)
+from production_hub.ui.main_window import MainWindow
 from production_hub.video.models import VideoSourceKey
 from scripts.calibrate_ptz_to_audience import main as calibration_workflow_main
 
@@ -47,32 +43,6 @@ APP = QApplication.instance() or QApplication([])
 
 
 class CameraCalibrationReviewTests(unittest.TestCase):
-    def test_tracking_indicator_dismisses_five_seconds_after_state_change(self) -> None:
-        indicator = TrackingStatusIndicator()
-        APP.processEvents()
-        self.assertTrue(indicator.isVisible())
-        self.assertTrue(indicator._dismiss_timer.isSingleShot())
-        self.assertEqual(
-            TRACKING_INDICATOR_TIMEOUT_MS,
-            indicator._dismiss_timer.interval(),
-        )
-
-        indicator._dismiss_timer.timeout.emit()
-        APP.processEvents()
-        self.assertFalse(indicator.isVisible())
-
-        # Polling the unchanged state must not make a dismissed indicator reappear.
-        indicator.set_tracking(False)
-        APP.processEvents()
-        self.assertFalse(indicator.isVisible())
-
-        indicator.set_tracking(True)
-        APP.processEvents()
-        self.assertTrue(indicator.isVisible())
-        self.assertTrue(indicator._dismiss_timer.isActive())
-        self.assertEqual("● TRACKING ON", indicator.label.text())
-        indicator.close()
-
     def test_review_loads_reference_markers_and_projects_each_ptz_pose(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -437,7 +407,7 @@ class CameraCalibrationReviewTests(unittest.TestCase):
             page.close()
             context.video.shutdown()
 
-    def test_click_target_fades_and_floating_window_uses_tracking_toggle(self) -> None:
+    def test_click_target_fades_and_floating_window_never_takes_focus(self) -> None:
         preview = VideoPreview("empty")
         image = QImage(320, 180, QImage.Format.Format_RGB32)
         image.fill(QColor("#182436"))
@@ -462,12 +432,8 @@ class CameraCalibrationReviewTests(unittest.TestCase):
             self.assertTrue(
                 window.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
             )
-            window.tracking_state_provider = lambda: (True, True)
-            window.refresh_tracking_button()
-            self.assertEqual("Disable Subject Tracking", window.tracking_button.text())
-            window.tracking_state_provider = lambda: (False, False)
-            window.refresh_tracking_button()
-            self.assertEqual("Enable Subject Tracking", window.tracking_button.text())
+            # Subject tracking is gone: the window is the view and nothing else.
+            self.assertFalse(hasattr(window, "tracking_button"))
             self.assertFalse(window.isVisible())
             page.floating_click_button.click()
             APP.processEvents()

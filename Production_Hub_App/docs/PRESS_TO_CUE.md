@@ -282,8 +282,8 @@ promptly, which is worth having, but the reference element is the actual fix.
 ## Phase 5 — verification
 
 Run the full realistic load: audio playing, motion background running, a prop
-rendered, Click-to-Frame open. Then run it again with PTZ tracking armed — a
-different CPU profile, and a separate acceptance condition.
+rendered, Click-to-Frame open. (PTZ subject tracking, once a separate CPU
+profile here, was removed in November 2026.)
 
 Exercise the real paths: fresh Bible entries from both song contexts, **physical
 clicker presses** (software-injected keys never reach the event tap, so that
@@ -294,9 +294,8 @@ test is meaningless), Look changes, Auto Show on.
 - The first Bible verse after any song Look renders correctly on the first
   click, 10 times out of 10, from both Malayalam and English contexts.
 - Press-to-cue p95 < 250 ms and max < 1 s across a full service with audio,
-  motion, a prop, and Click-to-Frame open — and again with tracking armed.
-- Production Hub stays under 15% CPU with Click-to-Frame open and tracking off,
-  and under 60% with tracking armed.
+  motion, a prop, and Click-to-Frame open.
+- Production Hub stays under 15% CPU with Click-to-Frame open.
 - ProPresenter finishes a three-hour service under 3 GB resident, zero swap.
 - Every physical clicker press across a full service produces exactly one slide
   action, verified from Hub logs — no injected keys.

@@ -19,7 +19,7 @@ from production_hub.calibration.relocalization import (
     RelocalizationState,
     _is_motion_safe_lock,
 )
-from production_hub.core.config.models import CameraTrackingConfig
+from production_hub.core.config.models import CameraSyncConfig
 from production_hub.video.frame_broker import LatestFrameBroker
 from production_hub.calibration.review import (
     CalibrationReviewData,
@@ -33,12 +33,7 @@ from production_hub.app.bootstrap import (
     ensure_camera_calibration_defaults,
     ensure_latest_automatic_calibration,
 )
-from production_hub.core.config.models import (
-    AppConfig,
-    CameraSceneRegion,
-    SceneRegionPoint,
-)
-from production_hub.tracking.scene_regions import transform_scene_regions
+from production_hub.core.config.models import AppConfig
 from production_hub.ui.pages.camera_control_page import CameraControlPage
 
 
@@ -51,7 +46,7 @@ class CameraCalibrationPhaseThreeABCTests(unittest.TestCase):
             service = AudienceRelocalizationService(
                 LatestFrameBroker(),
                 Path(directory),
-                CameraTrackingConfig(),
+                CameraSyncConfig(),
                 initially_active=False,
             )
             with patch.object(service, "start") as start:
@@ -213,51 +208,6 @@ class CameraCalibrationPhaseThreeABCTests(unittest.TestCase):
         expected_point /= expected_point[2]
         actual_point /= actual_point[2]
         self.assertLess(float(np.linalg.norm(expected_point[:2] - actual_point[:2])), 3.0)
-
-    def test_scene_planes_project_from_reference_into_live_coordinates(self) -> None:
-        region = CameraSceneRegion(
-            id="stage",
-            name="Stage",
-            kind="stage",
-            coordinate_space="calibration_reference",
-            calibration_reference="map-one",
-            points=[
-                SceneRegionPoint(0.1, 0.2),
-                SceneRegionPoint(0.5, 0.2),
-                SceneRegionPoint(0.5, 0.6),
-            ],
-        )
-        matrix = ((1.0, 0.0, 100.0), (0.0, 1.0, 50.0), (0.0, 0.0, 1.0))
-        transformed = transform_scene_regions([region], matrix, (1000, 500), (1000, 500))
-        self.assertEqual(1, len(transformed))
-        self.assertEqual("live_audience", transformed[0].coordinate_space)
-        self.assertAlmostEqual(0.2, transformed[0].points[0].x)
-        self.assertAlmostEqual(0.3, transformed[0].points[0].y)
-        self.assertEqual("map-one", transformed[0].calibration_reference)
-
-    def test_phase_two_drawings_migrate_to_current_calibration_reference(self) -> None:
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            map_path = self._write_map(root, "active", "2026-08-09T09:00:00+00:00")
-            CalibrationRegistry(root).approve_and_activate(map_path)
-            config = AppConfig()
-            config.integrations.camera_tracking.scene_regions = [
-                CameraSceneRegion(
-                    id="suggested-podium-v1",
-                    name="Podium",
-                    kind="custom",
-                    points=[
-                        SceneRegionPoint(0.1, 0.1),
-                        SceneRegionPoint(0.2, 0.1),
-                        SceneRegionPoint(0.2, 0.3),
-                    ],
-                )
-            ]
-            self.assertTrue(ensure_camera_calibration_defaults(config, root))
-            region = config.integrations.camera_tracking.scene_regions[0]
-            self.assertEqual("podium", region.kind)
-            self.assertEqual("calibration_reference", region.coordinate_space)
-            self.assertEqual("2026-08-09T09:00:00+00:00", region.calibration_reference)
 
     def test_legacy_relocalizer_defaults_migrate_without_overwriting_tuning(self) -> None:
         with TemporaryDirectory() as directory:

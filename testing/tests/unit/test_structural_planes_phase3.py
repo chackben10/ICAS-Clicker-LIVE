@@ -14,24 +14,10 @@ from production_hub.calibration.structural_planes import (
     StructuralPlaneSettings,
     extract_structural_planes,
 )
-from production_hub.core.config.models import CameraTrackingConfig, VideoConfig
-from production_hub.tracking.models import NormalizedRect, PersonCandidate, TrackingState
-from production_hub.tracking.scene_regions import structural_plane_regions
-from production_hub.tracking.service import PersonTrackingService
+from production_hub.core.config.models import CameraSyncConfig, VideoConfig
 from production_hub.video.frame_broker import LatestFrameBroker
 from production_hub.video.models import VideoSourceKey
 from production_hub.video.service import VideoService
-
-
-class _Detector:
-    backend_name = "Activity-gate detector"
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def detect(self, _image: QImage) -> list[PersonCandidate]:
-        self.calls += 1
-        return [PersonCandidate(NormalizedRect(0.2, 0.2, 0.2, 0.5), 0.9)]
 
 
 class _OutputProbe:
@@ -74,75 +60,12 @@ class StructuralPlanePhaseThreeTests(unittest.TestCase):
         self.assertTrue(all(plane.observation_count >= 2 for plane in result.planes))
         self.assertTrue(all(len(plane.polygon) >= 3 for plane in result.planes))
 
-    def test_plane_artifact_preserves_cross_camera_evidence(self) -> None:
-        regions = structural_plane_regions(
-            {
-                "created_at": "2026-08-09T18:00:00+00:00",
-                "calibration_reference": "map-1",
-                "planes": [
-                    {
-                        "id": "generated-structural-plane-one",
-                        "name": "Structural Plane 01",
-                        "polygon": [[0.1, 0.2], [0.4, 0.2], [0.35, 0.5]],
-                        "color": "#25d0c8",
-                        "supporting_poses": ["wide", "left", "right"],
-                        "support_points": 78,
-                        "confidence": 0.91,
-                    }
-                ],
-            }
-        )
-        self.assertEqual(1, len(regions))
-        region = regions[0]
-        self.assertEqual("cross_camera_structural_plane", region.generation_method)
-        self.assertEqual("map-1", region.calibration_reference)
-        self.assertEqual(3, len(region.supporting_poses))
-        self.assertEqual(78, region.support_points)
-        self.assertAlmostEqual(0.91, region.confidence)
-
-    def test_person_analysis_is_dormant_until_runtime_activity_is_granted(self) -> None:
-        broker = LatestFrameBroker()
-        config = CameraTrackingConfig(
-            enabled=True,
-            analyze_audience=True,
-            analyze_ptz=False,
-            analysis_fps=12,
-        )
-        detector = _Detector()
-        service = PersonTrackingService(
-            broker,
-            config,
-            detector_factory=lambda _config: detector,
-            initially_active=False,
-        )
-        service.start()
-        try:
-            first = broker.publish(VideoSourceKey.AUDIENCE, self._frame(), frame_rate=30)
-            time.sleep(0.15)
-            self.assertEqual(0, detector.calls)
-            self.assertEqual(
-                TrackingState.IDLE,
-                service.snapshot(VideoSourceKey.AUDIENCE).state,
-            )
-            service.set_active(True)
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                snapshot = service.snapshot(VideoSourceKey.AUDIENCE)
-                if snapshot.analyzed_sequence >= first.sequence:
-                    break
-                time.sleep(0.01)
-            self.assertGreaterEqual(detector.calls, 1)
-            self.assertEqual(TrackingState.RUNNING, snapshot.state)
-        finally:
-            service.stop()
-
-    def test_video_outputs_are_not_held_active_by_enabled_but_idle_vision(self) -> None:
+    def test_video_outputs_are_held_active_only_by_a_feature_that_needs_them(self) -> None:
         with TemporaryDirectory() as directory:
-            tracking = CameraTrackingConfig(enabled=True, relocalization_enabled=True)
             service = VideoService(
                 VideoConfig(enabled=False),
                 Path(directory),
-                tracking_config=tracking,
+                sync_config=CameraSyncConfig(relocalization_enabled=True),
             )
             audience = _OutputProbe()
             ptz = _OutputProbe()
@@ -153,10 +76,11 @@ class StructuralPlanePhaseThreeTests(unittest.TestCase):
             service._update_output_activity()
             self.assertFalse(audience.active)
             self.assertFalse(ptz.active)
-            service.set_tracking_activity(True)
+            # Camera Sync reads the Audience camera only.
+            service.set_calibration_activity(True, owner="click_to_frame")
             self.assertTrue(audience.active)
-            self.assertTrue(ptz.active)
-            service.set_tracking_activity(False)
+            self.assertFalse(ptz.active)
+            service.set_calibration_activity(False, owner="click_to_frame")
             self.assertFalse(audience.active)
             self.assertFalse(ptz.active)
 

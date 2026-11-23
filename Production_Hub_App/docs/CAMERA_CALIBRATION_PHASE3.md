@@ -24,9 +24,7 @@ python3 -m pip install -r requirements.txt
 python3 scripts/calibrate_camera_views.py
 ```
 
-Live runs automatically use the stable `Production Hub Dev.app` identity so
-the PTZ camera uses the same macOS Camera permission as source-mode Production
-Hub. The default output is:
+The default output is:
 
 ```text
 ~/Library/Application Support/Production Hub/calibration/YYYYMMDD-HHMMSS/
@@ -71,7 +69,7 @@ a separate match/overlay review for every pose.
 
 ## Production Hub review and calibration action
 
-Camera Control's **Tracking Marker Review** loads the newest accepted map from
+Camera Control's **Camera Sync Marker Review** loads the newest accepted map from
 Application Support and remains usable from saved images when the room is dark
 or cameras are offline. Unique physical points are labeled identically in the
 Audience and selected PTZ pose. The operator can select a point in either image,
@@ -148,14 +146,12 @@ python3 scripts/build_structural_planes.py \
 
 ### Idle workload policy
 
-Person inference and live Audience relocalization require an explicit runtime
-activity grant. When neither active person tracking nor calibration/review is
-in use, both workers sleep on events, analyze zero frames, and do not keep NDI
-or local-camera pixel conversion active. Opening a calibration or plane-review
-window wakes relocalization; enabling person detection while Camera Control is
-visible wakes the configured tracking sources. Closing or leaving those
-workflows immediately returns the services to `Idle`. This activity gate
-grants computation only and never grants PTZ motion authority.
+Live Audience relocalization requires an explicit runtime activity grant. When
+neither calibration/review nor click-to-frame is in use, it sleeps on events,
+analyzes zero frames, and does not keep NDI or local-camera pixel conversion
+active. Opening a calibration window, Camera Control or the click-to-frame
+window wakes it; closing or leaving them returns it to `Idle`. This activity
+gate grants computation only and never moves the PTZ.
 
 ## Offline reproduction
 

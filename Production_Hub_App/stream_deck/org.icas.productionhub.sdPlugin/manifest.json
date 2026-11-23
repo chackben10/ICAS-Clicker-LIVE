@@ -1,7 +1,7 @@
 {
   "UUID": "org.icas.productionhub",
   "Name": "Production Hub",
-  "Description": "Local service cues, pads, presentation settings and PTZ subject tracking.",
+  "Description": "Local service cues, pads and presentation settings.",
   "Author": "ICAS",
   "Version": "1.1.1.0",
   "SDKVersion": 2,

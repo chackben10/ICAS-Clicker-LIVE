@@ -16,11 +16,6 @@ APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from production_hub.app.dev_launcher import (
-    should_use_development_app,
-    run_python_entry_in_development_app,
-    without_dev_child_argument,
-)
 
 
 def parse_args(arguments: list[str]) -> argparse.Namespace:
@@ -52,13 +47,7 @@ def parse_args(arguments: list[str]) -> argparse.Namespace:
 
 
 def main(arguments: list[str] | None = None) -> int:
-    raw_arguments = list(sys.argv[1:] if arguments is None else arguments)
-    child_arguments = without_dev_child_argument(raw_arguments)
-    offline = "--audience-image" in child_arguments or "--ptz-image" in child_arguments
-    if not offline and should_use_development_app(raw_arguments):
-        return run_python_entry_in_development_app(raw_arguments, APP_ROOT, Path(__file__))
-
-    args = parse_args(child_arguments)
+    args = parse_args(list(sys.argv[1:] if arguments is None else arguments))
     if bool(args.audience_image) != bool(args.ptz_image):
         print("Both --audience-image and --ptz-image are required for offline calibration.", file=sys.stderr)
         return 1
@@ -183,7 +172,7 @@ def _capture_live_pairs(
 ):
     from PySide6.QtWidgets import QApplication
 
-    from production_hub.core.config.models import AppPaths, CameraTrackingConfig, VideoConfig
+    from production_hub.core.config.models import AppPaths, CameraSyncConfig, VideoConfig
     from production_hub.core.config.repository import ConfigRepository
     from production_hub.video.models import VideoSourceKey, VideoSourceState
     from production_hub.video.service import VideoService
@@ -200,7 +189,7 @@ def _capture_live_pairs(
     service = VideoService(
         video_config,
         data_root,
-        tracking_config=CameraTrackingConfig(enabled=False),
+        sync_config=CameraSyncConfig(),
     )
     service.initialize_qt()
     service.set_preview_active(True)

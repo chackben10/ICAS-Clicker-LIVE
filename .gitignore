@@ -11,5 +11,5 @@ testing/.venv/
 testing/benchmarks/outputs/*
 !testing/benchmarks/outputs/.gitkeep
 
-# Stage-realism rendered assets: derived from this Mac's calibration and church streams (real people); rebuild with testing/stage_realism/tools/.
+# Leftover stage-realism assets from the removed PTZ tracking tests (real people from church streams); never commit.
 testing/stage_realism/assets/

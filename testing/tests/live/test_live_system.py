@@ -18,7 +18,6 @@ from production_hub.core.config.models import AppPaths
 from production_hub.core.config.repository import ConfigRepository
 from production_hub.integrations.panasonic_awp.service import PanasonicAwpService
 from production_hub.integrations.propresenter.audio_service import normalize_pad_key
-from production_hub.tracking.service import PersonTrackingService
 from production_hub.video.frame_broker import LatestFrameBroker
 from production_hub.video.models import VideoSourceKey, VideoSourceState
 from production_hub.video.ndi_native import NativeNDI
@@ -151,7 +150,7 @@ def test_enabled_live_integrations(live_config, live_metrics) -> None:
             assert name in health, f"Missing live health entry for {name}"
             assert health[name]["status"] == "Connected", health[name]
 
-    for path in ("/health", "/active-presentation", "/slide-index", "/scene/current", "/score", "/api/camera/tracking"):
+    for path in ("/health", "/active-presentation", "/slide-index", "/scene/current", "/score", "/api/camera/calibration"):
         for _ in range(5):
             status, _payload, latency = request(live_config, path)
             assert status == 200, (path, status, _payload)
@@ -417,16 +416,10 @@ def _wait_until(predicate, timeout: float, interval: float = 0.05):
     return last
 
 
-def test_synthetic_ndi_vision_tracking_and_dropout_recovery(live_config, live_metrics, tmp_path: Path) -> None:
+def test_synthetic_ndi_audience_frames_and_dropout_recovery(live_config, live_metrics, tmp_path: Path) -> None:
+    """The Audience camera's NDI path, which Camera Sync and click-to-frame read."""
+
     broker = LatestFrameBroker()
-    tracking_config = type(live_config.integrations.camera_tracking).from_dict(
-        live_config.integrations.camera_tracking.to_dict()
-    )
-    tracking_config.enabled = True
-    tracking_config.analyze_audience = True
-    tracking_config.audience_region_filter_enabled = False
-    tracking = PersonTrackingService(broker, tracking_config, initially_active=True)
-    scenario_metrics: list[float] = []
     with NDISyntheticSender(output_dir=tmp_path) as sender:
         sender.send(fixture_frame(SINGLE_PERSON, width=640, height=360), fps=15)
         discovery: tuple[str, list[str]] | None = None
@@ -451,27 +444,19 @@ def test_synthetic_ndi_vision_tracking_and_dropout_recovery(live_config, live_me
         )
         source.start()
         source.set_output_active(True)
-        tracking.start()
         try:
-            for scenario, minimum_subjects in (("single-person", 1), ("multi-person", 2), ("crossing", 1), ("rapid-motion", 1)):
-                analyzed_before = tracking.snapshot(VideoSourceKey.AUDIENCE).analyzed_frames
+            for scenario in ("single-person", "multi-person", "crossing", "rapid-motion"):
+                received_before = broker.snapshot(VideoSourceKey.AUDIENCE).received_frames
                 worker = threading.Thread(target=stream_scenario, args=(sender, scenario, 3.0, 20), daemon=True)
-                started = time.perf_counter()
                 worker.start()
-                snapshot = _wait_until(
-                    lambda: (
-                        current
-                        if (current := tracking.snapshot(VideoSourceKey.AUDIENCE)).analyzed_frames > analyzed_before
-                        and current.raw_candidates >= minimum_subjects
-                        else None
-                    ),
+                arrived = _wait_until(
+                    lambda: broker.snapshot(VideoSourceKey.AUDIENCE)
+                    if broker.snapshot(VideoSourceKey.AUDIENCE).received_frames > received_before
+                    else None,
                     8,
                 )
-                analysis_age = snapshot.analysis_age_seconds if snapshot is not None else None
                 worker.join(timeout=5)
-                assert snapshot is not None, (scenario, tracking.snapshot(VideoSourceKey.AUDIENCE))
-                assert analysis_age is None or analysis_age < 2.0
-                scenario_metrics.append(snapshot.inference_ms)
+                assert arrived is not None, (scenario, broker.snapshot(VideoSourceKey.AUDIENCE))
 
             before = broker.snapshot(VideoSourceKey.AUDIENCE).received_frames
             worker = threading.Thread(target=stream_scenario, args=(sender, "dropout", 6.0, 20), daemon=True)
@@ -510,60 +495,33 @@ def test_synthetic_ndi_vision_tracking_and_dropout_recovery(live_config, live_me
                 direction="higher_is_better",
             )
         finally:
-            tracking.stop()
             source.stop()
-    add_metric(live_metrics, "tracking_inference", scenario_metrics)
 
 
 @pytest.mark.asyncio
-async def test_calibrated_click_trajectory_moves_then_disarms_and_restores(live_config, live_metrics) -> None:
+async def test_calibrated_click_to_frame_moves_and_restores(live_config, live_metrics) -> None:
+    """Two clicks on the calibration canvas move the real PTZ to two places."""
+
+    from production_hub.tracking.click_to_frame import ClickToFrameService
+
     camera = PanasonicAwpService(live_config.integrations.panasonic)
     original_pan, original_tilt = await camera.query_pan_tilt_position()
     original_zoom = await camera.query_zoom_position()
-    positions: list[tuple[int, int]] = []
+    service = ClickToFrameService(
+        None, camera, live_config.integrations.camera_tracking, production_data_root(),
+    )
+    positions = []
     settle_samples: list[float] = []
     try:
-        status, payload, _ = request(live_config, "/api/camera/automation/configure", method="POST", payload={"mode": "click"})
-        assert status == 200, payload
-        ready = _wait_until(
-            lambda: calibration
-            if (
-                (status_payload := request(live_config, "/api/camera/calibration"))[0] == 200
-                and isinstance((calibration := status_payload[1]), dict)
-                and calibration.get("motionSafe") is True
-            )
-            else None,
-            45,
-            interval=0.25,
-        )
-        assert ready is not None, request(live_config, "/api/camera/calibration")[1]
         for x in (0.30, 0.70):
-            status, payload, _ = request(
-                live_config,
-                "/api/camera/automation/click-target",
-                method="POST",
-                payload={"x": x, "y": 0.55},
-            )
-            assert status == 200, payload
-            status, payload, _ = request(live_config, "/api/camera/automation/arm", method="POST", payload={})
-            assert status == 200, payload
             started = time.perf_counter()
-            prior = positions[-1] if positions else (original_pan, original_tilt)
-            position = None
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                candidate = await camera.query_pan_tilt_position()
-                if abs(candidate[0] - prior[0]) + abs(candidate[1] - prior[1]) > 20:
-                    position = candidate
-                    break
-                await asyncio.sleep(0.2)
-            assert position is not None, (x, prior)
-            positions.append(position)
+            pose = await asyncio.to_thread(service.frame_reference_target, x, 0.55)
+            positions.append(pose)
             settle_samples.append((time.perf_counter() - started) * 1000)
-            request(live_config, "/api/camera/automation/disarm", method="POST", payload={})
-        assert abs(positions[0][0] - positions[1][0]) + abs(positions[0][1] - positions[1][1]) > 20
+        assert abs(positions[0].pan - positions[1].pan) + abs(positions[0].tilt - positions[1].tilt) > 20
+        # A click keeps the operator's zoom.
+        assert all(abs(pose.zoom - original_zoom) <= live_config.integrations.camera_tracking.automation.zoom_deadband_units for pose in positions)
     finally:
-        request(live_config, "/api/camera/automation/disarm", method="POST", payload={})
         await camera.absolute_pan_tilt(original_pan, original_tilt)
         await camera.absolute_zoom(original_zoom)
         await camera.focus_auto()

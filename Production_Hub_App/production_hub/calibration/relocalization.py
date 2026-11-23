@@ -15,8 +15,7 @@ from production_hub.calibration.review import (
     CalibrationReviewData,
     load_active_calibration_review,
 )
-from production_hub.core.config.models import CameraSceneRegion, CameraTrackingConfig
-from production_hub.tracking.scene_regions import transform_scene_regions
+from production_hub.core.config.models import CameraSyncConfig
 from production_hub.video.frame_broker import LatestFrameBroker
 from production_hub.video.models import VideoSourceKey
 
@@ -258,7 +257,7 @@ class AudienceRelocalizationService:
         self,
         broker: LatestFrameBroker,
         data_root: Path,
-        config: CameraTrackingConfig,
+        config: CameraSyncConfig,
         logger: Any | None = None,
         *,
         initially_active: bool = True,
@@ -310,7 +309,7 @@ class AudienceRelocalizationService:
             else:
                 self._snapshot.state = RelocalizationState.IDLE
                 self._snapshot.message = (
-                    "Heavily throttled until calibration or tracking is actively in use"
+                    "Heavily throttled until calibration or click-to-frame is in use"
                 )
                 self._snapshot.marker_positions = ()
                 self._snapshot.analysis_fps = 0.0
@@ -333,7 +332,7 @@ class AudienceRelocalizationService:
             self._snapshot.message = (
                 "Loading the approved Audience calibration"
                 if self.active
-                else "Heavily throttled until calibration or tracking is actively in use"
+                else "Heavily throttled until calibration or click-to-frame is in use"
             )
         self._thread = threading.Thread(
             target=self._run,
@@ -357,7 +356,7 @@ class AudienceRelocalizationService:
             self._engine = None
             self._review = None
 
-    def reconfigure(self, config: CameraTrackingConfig) -> None:
+    def reconfigure(self, config: CameraSyncConfig) -> None:
         old_signature = (
             self.config.relocalization_enabled,
             self.config.relocalization_fps,
@@ -388,30 +387,6 @@ class AudienceRelocalizationService:
     def snapshot(self) -> RelocalizationSnapshot:
         with self._lock:
             return self._snapshot.copy()
-
-    def stabilized_regions(
-        self,
-        regions: list[CameraSceneRegion] | tuple[CameraSceneRegion, ...],
-    ) -> tuple[CameraSceneRegion, ...]:
-        snapshot = self.snapshot()
-        with self._lock:
-            review = self._review
-        if snapshot.state != RelocalizationState.LOCKED or review is None:
-            return ()
-        # Scene polygons are normalized against the fixed Audience camera.
-        # A calibration-version mismatch is still surfaced in the editor for
-        # review, but it must not make every stage region disappear at runtime.
-        # Projecting them through the current, approved relocalization is the
-        # conservative fallback: admission remains restricted to the stage
-        # side of the room, and motion still fails closed unless this approved
-        # map itself is locked.
-        compatible = tuple(regions)
-        return transform_scene_regions(
-            compatible,
-            snapshot.reference_to_live,
-            snapshot.reference_size,
-            snapshot.live_size,
-        )
 
     def live_point_to_reference(self, x: float, y: float) -> tuple[float, float] | None:
         snapshot = self.snapshot()

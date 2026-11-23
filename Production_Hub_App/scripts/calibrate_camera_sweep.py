@@ -22,7 +22,6 @@ from production_hub.calibration.ptz_sweep import (
     move_to_pose,
     read_pose,
 )
-from production_hub.app.dev_launcher import DEV_CHILD_ARGUMENT
 from production_hub.core.config.models import AppPaths
 from production_hub.core.config.repository import ConfigRepository, default_app_root
 from production_hub.integrations.panasonic_awp.service import PanasonicAwpService
@@ -105,7 +104,6 @@ async def run_sweep(args: argparse.Namespace) -> int:
             from scripts.calibrate_camera_views import main as calibrate_view
 
             calibration_arguments = [
-                DEV_CHILD_ARGUMENT,
                 "--data-dir",
                 str(data_root),
                 "--output",

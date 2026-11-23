@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
 
-from production_hub.api.routes.camera_tracking import _require_privileged, subject_tracking_payload
+from production_hub.api.routes.camera import _require_privileged
 from production_hub.core.config.defaults import PRESENTATION_FOCUS_AUTOMATION_KEY
 from production_hub.integrations.stream_deck import StreamDeckConflict
 
@@ -23,7 +23,6 @@ def router(context) -> APIRouter:
             "focus": None if focus is None else {
                 "enabled": focus.enabled, "debounceSeconds": focus.debounce_seconds,
             },
-            "tracking": subject_tracking_payload(context),
             "integrations": [item.to_dict() for item in context.health_monitor.integration_list()],
             "obsScene": context.obs.current_scene,
         }

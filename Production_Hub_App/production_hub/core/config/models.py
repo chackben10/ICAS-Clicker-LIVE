@@ -319,21 +319,12 @@ class ViscaConfig(JsonModel):
     ack_response_enabled: bool = True
     completion_response_enabled: bool = True
     tenveo_compatibility_enabled: bool = True
-    autofocus_toggles_subject_tracking: bool = True
-    tracking_toggle_debounce_seconds: float = 0.75
     port_conflict_behavior: str = "cancel"
     safe_mode_for_port_conflicts: bool = True
 
     def __post_init__(self) -> None:
         self.listen_ip = _non_empty(self.listen_ip, "visca.listen_ip")
         self.udp_port = _port(self.udp_port, "visca.udp_port")
-        self.autofocus_toggles_subject_tracking = bool(
-            self.autofocus_toggles_subject_tracking
-        )
-        self.tracking_toggle_debounce_seconds = max(
-            0.25,
-            min(3.0, float(self.tracking_toggle_debounce_seconds)),
-        )
 
 
 @dataclass
@@ -381,8 +372,6 @@ class VideoConfig(JsonModel):
     match_device_capture_format: bool = True
     preview_fps: float = 12.0
     stale_after_seconds: float = 1.5
-    recording_fps: float = 10.0
-    recording_max_width: int = 1280
 
     def __post_init__(self) -> None:
         self.audience_source_type = self._source_type(
@@ -408,8 +397,6 @@ class VideoConfig(JsonModel):
         self.preferred_fps = max(1.0, min(120.0, float(self.preferred_fps)))
         self.preview_fps = max(1.0, min(30.0, float(self.preview_fps)))
         self.stale_after_seconds = max(0.5, min(30.0, float(self.stale_after_seconds)))
-        self.recording_fps = max(1.0, min(30.0, float(self.recording_fps)))
-        self.recording_max_width = max(320, min(3840, int(self.recording_max_width)))
 
     @staticmethod
     def _source_type(value: str, field_name: str) -> str:
@@ -420,398 +407,46 @@ class VideoConfig(JsonModel):
 
 
 @dataclass
-class SceneRegionPoint(JsonModel):
-    x: float
-    y: float
+class ClickToFrameConfig(JsonModel):
+    """Click-to-frame: the box one click frames, and when the camera has arrived.
 
-    def __post_init__(self) -> None:
-        self.x = max(0.0, min(1.0, float(self.x)))
-        self.y = max(0.0, min(1.0, float(self.y)))
+    Stored under ``camera_tracking.automation`` (the profile key from when
+    this section also held subject tracking).
+    """
 
-
-@dataclass
-class CameraSceneRegion(JsonModel):
-    id: str
-    name: str
-    points: list[SceneRegionPoint]
-    kind: str = "custom"
-    source: str = "audience"
-    color: str = "#7c5cff"
-    enabled: bool = True
-    suggested: bool = False
-    coordinate_space: str = "calibration_reference"
-    calibration_reference: str = ""
-    generation_method: str = ""
-    generated_at: str = ""
-    supporting_poses: list[str] = field(default_factory=list)
-    support_points: int = 0
-    confidence: float = 0.0
-
-    def __post_init__(self) -> None:
-        self.id = _non_empty(self.id, "camera_scene_region.id")
-        self.name = _non_empty(self.name, "camera_scene_region.name")
-        self.kind = str(self.kind or "custom").strip().casefold().replace(" ", "_")
-        if self.kind not in {
-            "stage",
-            "front_stage",
-            "altar",
-            "podium",
-            "audience",
-            "custom",
-        }:
-            raise ValidationError(
-                "camera_scene_region.kind must be stage, front_stage, altar, podium, audience, or custom"
-            )
-        self.source = str(self.source or "audience").strip().casefold()
-        if self.source not in {"audience", "ptz"}:
-            raise ValidationError("camera_scene_region.source must be audience or ptz")
-        self.color = str(self.color or "#7c5cff").strip()
-        self.suggested = bool(self.suggested)
-        self.coordinate_space = str(
-            self.coordinate_space or "calibration_reference"
-        ).strip().casefold()
-        if self.coordinate_space not in {"calibration_reference", "live_audience"}:
-            raise ValidationError(
-                "camera_scene_region.coordinate_space must be calibration_reference or live_audience"
-            )
-        self.calibration_reference = str(self.calibration_reference or "").strip()
-        self.generation_method = str(self.generation_method or "").strip()
-        self.generated_at = str(self.generated_at or "").strip()
-        self.supporting_poses = [
-            str(value).strip()
-            for value in self.supporting_poses
-            if str(value).strip()
-        ]
-        self.support_points = max(0, int(self.support_points))
-        self.confidence = max(0.0, min(1.0, float(self.confidence)))
-        if len(self.points) < 3:
-            raise ValidationError("camera_scene_region.points must contain at least three points")
-
-
-@dataclass
-class PtzAutomationConfig(JsonModel):
-    """Framing policy and guarded motion limits; arming is runtime-only."""
-
-    mode: str = "off"
-    podium_zoom_enabled: bool = True
-    podium_region_horizontal_inset_ratio: float = 0.18
-    decision_fps: float = 4.0
-    # The 2026-09 tracking (smooth pursuit, escape zoom, headroom, framed hold,
-    # stricter identity and person detection). Off falls back to the earlier
-    # behaviour immediately, mid-service if need be.
-    improved_tracking_enabled: bool = True
-    minimum_subject_age_frames: int = 2
-    target_padding_x: float = 0.10
-    target_padding_y: float = 0.12
-    single_subject_frame_height: float = 0.72
-    podium_subject_frame_height: float = 0.84
-    group_frame_height: float = 0.76
-    adaptive_subject_framing_enabled: bool = True
-    subject_safety_padding_x: float = 0.05
-    subject_safety_padding_y: float = 0.05
-    subject_center_deadband_x: float = 0.06
-    subject_center_deadband_y: float = 0.09
-    subject_minimum_occupancy: float = 0.74
-    subject_maximum_occupancy: float = 0.88
-    subject_maximum_width_occupancy: float = 0.92
-    group_minimum_occupancy: float = 0.70
-    group_maximum_occupancy: float = 0.86
-    group_minimum_width_occupancy: float = 0.72
-    group_maximum_width_occupancy: float = 0.92
-    raised_gesture_maximum_occupancy: float = 0.84
-    off_podium_subject_frame_height: float = 0.88
-    subject_zoom_center_gate_x: float = 0.16
     click_target_width: float = 0.12
     click_target_height: float = 0.34
-    target_dwell_seconds: float = 0.35
-    target_loss_hold_seconds: float = 2.5
-    target_loss_disarm_seconds: float = 12.0
-    minimum_command_interval_seconds: float = 0.65
     pan_deadband_units: int = 80
     tilt_deadband_units: int = 60
     zoom_deadband_units: int = 35
-    maximum_pan_step_units: int = 320
-    maximum_tilt_step_units: int = 220
-    maximum_zoom_step_units: int = 100
-    subject_lock_maximum_match_distance: float = 0.30
-    maximum_locked_subjects: int = 3
-    subject_lock_formation_grace_seconds: float = 1.5
-    subject_lock_retire_seconds: float = 8.0
-    subject_lock_hold_seconds: float = 1.0
-    recovery_frame_height: float = 0.70
-    continuous_pan_max_speed: int = 26
-    continuous_tilt_max_speed: int = 14
-    continuous_zoom_max_speed: int = 8
-    group_zoom_out_max_speed: int = 20
-    continuous_speed_slew_per_second: float = 18.0
-    continuous_error_smoothing: float = 0.58
-    continuous_velocity_smoothing: float = 0.45
-    continuous_prediction_seconds: float = 0.55
-    continuous_zoom_dwell_seconds: float = 0.60
-    continuous_command_refresh_seconds: float = 0.50
-    audience_handoff_max_seconds: float = 14.0
-    audience_handoff_max_pan_units: int = 2600
-    audience_handoff_max_tilt_units: int = 900
-    audience_handoff_reversal_deadband_units: int = 120
-    continuous_control_revision: int = 1
-    manual_override_pan_units: int = 420
-    manual_override_tilt_units: int = 320
-    manual_override_zoom_units: int = 140
-    manual_override_grace_seconds: float = 2.5
 
     def __post_init__(self) -> None:
-        self.mode = str(self.mode or "off").strip().casefold().replace("+", "_")
-        if self.mode not in {"off", "subject", "stage", "stage_altar", "click"}:
-            raise ValidationError(
-                "ptz_automation.mode must be off, subject, stage, stage_altar, or click"
-            )
-        self.decision_fps = max(1.0, min(8.0, float(self.decision_fps)))
-        self.improved_tracking_enabled = bool(self.improved_tracking_enabled)
-        self.minimum_subject_age_frames = max(1, min(30, int(self.minimum_subject_age_frames)))
-        self.target_padding_x = max(0.0, min(0.40, float(self.target_padding_x)))
-        self.target_padding_y = max(0.0, min(0.40, float(self.target_padding_y)))
-        self.single_subject_frame_height = max(
-            0.30, min(0.95, float(self.single_subject_frame_height))
-        )
-        self.podium_subject_frame_height = max(
-            0.40, min(0.98, float(self.podium_subject_frame_height))
-        )
-        self.podium_region_horizontal_inset_ratio = max(
-            0.0, min(0.40, float(self.podium_region_horizontal_inset_ratio))
-        )
-        self.group_frame_height = max(0.30, min(0.95, float(self.group_frame_height)))
-        self.adaptive_subject_framing_enabled = bool(
-            self.adaptive_subject_framing_enabled
-        )
-        for field_name in (
-            "subject_safety_padding_x",
-            "subject_safety_padding_y",
-        ):
-            setattr(
-                self,
-                field_name,
-                max(0.0, min(0.20, float(getattr(self, field_name)))),
-            )
-        self.subject_center_deadband_x = max(
-            0.0, min(0.25, float(self.subject_center_deadband_x))
-        )
-        self.subject_center_deadband_y = max(
-            0.0, min(0.25, float(self.subject_center_deadband_y))
-        )
-        self.subject_minimum_occupancy = max(
-            0.30, min(0.95, float(self.subject_minimum_occupancy))
-        )
-        self.subject_maximum_occupancy = max(
-            self.subject_minimum_occupancy,
-            min(0.98, float(self.subject_maximum_occupancy)),
-        )
-        self.subject_maximum_width_occupancy = max(
-            0.50, min(0.98, float(self.subject_maximum_width_occupancy))
-        )
-        self.group_minimum_occupancy = max(
-            0.30, min(0.95, float(self.group_minimum_occupancy))
-        )
-        self.group_maximum_occupancy = max(
-            self.group_minimum_occupancy,
-            min(0.98, float(self.group_maximum_occupancy)),
-        )
-        # How much of the frame WIDTH a group envelope may occupy. A row of
-        # people is bounded horizontally long before it is bounded vertically,
-        # so group framing needs its own budget on that axis.
-        self.group_minimum_width_occupancy = max(
-            0.20, min(0.95, float(self.group_minimum_width_occupancy))
-        )
-        self.group_maximum_width_occupancy = max(
-            self.group_minimum_width_occupancy,
-            min(0.98, float(self.group_maximum_width_occupancy)),
-        )
-        self.raised_gesture_maximum_occupancy = max(
-            0.50, min(0.95, float(self.raised_gesture_maximum_occupancy))
-        )
-        self.off_podium_subject_frame_height = max(
-            0.65,
-            min(0.95, float(self.off_podium_subject_frame_height)),
-        )
-        self.subject_zoom_center_gate_x = max(
-            0.08,
-            min(0.30, float(self.subject_zoom_center_gate_x)),
-        )
         self.click_target_width = max(0.02, min(0.60, float(self.click_target_width)))
         self.click_target_height = max(0.05, min(0.80, float(self.click_target_height)))
-        self.target_dwell_seconds = max(0.0, min(5.0, float(self.target_dwell_seconds)))
-        self.target_loss_hold_seconds = max(
-            0.5, min(30.0, float(self.target_loss_hold_seconds))
-        )
-        self.target_loss_disarm_seconds = max(
-            self.target_loss_hold_seconds,
-            min(120.0, float(self.target_loss_disarm_seconds)),
-        )
-        self.minimum_command_interval_seconds = max(
-            0.25, min(5.0, float(self.minimum_command_interval_seconds))
-        )
         for field_name, low, high in (
             ("pan_deadband_units", 10, 1000),
             ("tilt_deadband_units", 10, 1000),
             ("zoom_deadband_units", 5, 500),
-            ("maximum_pan_step_units", 40, 2000),
-            ("maximum_tilt_step_units", 40, 2000),
-            ("maximum_zoom_step_units", 20, 500),
-            ("manual_override_pan_units", 100, 4000),
-            ("manual_override_tilt_units", 100, 4000),
-            ("manual_override_zoom_units", 40, 1000),
         ):
             setattr(self, field_name, max(low, min(high, int(getattr(self, field_name)))))
-        self.subject_lock_maximum_match_distance = max(
-            0.08,
-            min(0.60, float(self.subject_lock_maximum_match_distance)),
-        )
-        self.maximum_locked_subjects = max(1, min(5, int(self.maximum_locked_subjects)))
-        # People do not all become stable detections on the same frame. This
-        # window lets the roster finish forming after arming; it never lets a
-        # newcomer join a group that has already settled.
-        self.subject_lock_formation_grace_seconds = max(
-            0.0, min(6.0, float(self.subject_lock_formation_grace_seconds))
-        )
-        # A locked person who has been gone this long has left, and holding a
-        # place for them keeps the camera off the people who are still there.
-        self.subject_lock_retire_seconds = max(
-            2.0, min(60.0, float(self.subject_lock_retire_seconds))
-        )
-        # How long a group member missed by both detectors keeps their place in
-        # the composition. Apple Vision drops a stationary person for a frame
-        # or two regularly; without this the shot collapses onto whoever was
-        # still detected and lurches back when they reappear.
-        self.subject_lock_hold_seconds = max(
-            0.0, min(4.0, float(self.subject_lock_hold_seconds))
-        )
-        # How much of the frame the locked people's known wide-camera positions
-        # should fill while the PTZ is reacquiring them. This is what bounds
-        # the recovery widening: the camera opens up to this framing of the
-        # Audience estimate and no further.
-        self.recovery_frame_height = max(
-            0.30, min(0.95, float(self.recovery_frame_height))
-        )
-        self.continuous_control_revision = max(
-            1,
-            int(self.continuous_control_revision),
-        )
-        if self.continuous_control_revision < 2:
-            # Revision 1 produced beautifully smooth motion but capped motor
-            # speed too low to follow a walking subject. These controls are not
-            # user-facing, so migrate persisted revision-1 values atomically.
-            self.continuous_pan_max_speed = 26
-            self.continuous_tilt_max_speed = 14
-            self.continuous_zoom_max_speed = 8
-            self.continuous_speed_slew_per_second = 18.0
-            self.continuous_error_smoothing = 0.58
-            self.continuous_velocity_smoothing = 0.45
-            self.continuous_prediction_seconds = 0.55
-            self.continuous_zoom_dwell_seconds = 0.60
-            self.continuous_control_revision = 2
-        for field_name, low, high in (
-            ("continuous_pan_max_speed", 2, 30),
-            ("continuous_tilt_max_speed", 2, 30),
-            ("continuous_zoom_max_speed", 2, 15),
-            ("group_zoom_out_max_speed", 2, 30),
-        ):
-            setattr(self, field_name, max(low, min(high, int(getattr(self, field_name)))))
-        self.continuous_speed_slew_per_second = max(
-            2.0,
-            min(30.0, float(self.continuous_speed_slew_per_second)),
-        )
-        self.continuous_error_smoothing = max(
-            0.10,
-            min(1.0, float(self.continuous_error_smoothing)),
-        )
-        self.continuous_velocity_smoothing = max(
-            0.10,
-            min(1.0, float(self.continuous_velocity_smoothing)),
-        )
-        self.continuous_prediction_seconds = max(
-            0.0,
-            min(1.5, float(self.continuous_prediction_seconds)),
-        )
-        self.continuous_zoom_dwell_seconds = max(
-            0.0,
-            min(3.0, float(self.continuous_zoom_dwell_seconds)),
-        )
-        self.continuous_command_refresh_seconds = max(
-            0.20,
-            min(2.0, float(self.continuous_command_refresh_seconds)),
-        )
-        self.audience_handoff_max_seconds = max(
-            1.0,
-            min(20.0, float(self.audience_handoff_max_seconds)),
-        )
-        self.audience_handoff_max_pan_units = max(
-            200,
-            min(4000, int(self.audience_handoff_max_pan_units)),
-        )
-        self.audience_handoff_max_tilt_units = max(
-            120,
-            min(2400, int(self.audience_handoff_max_tilt_units)),
-        )
-        self.audience_handoff_reversal_deadband_units = max(
-            20,
-            min(600, int(self.audience_handoff_reversal_deadband_units)),
-        )
-        self.manual_override_grace_seconds = max(
-            1.0, min(10.0, float(self.manual_override_grace_seconds))
-        )
 
 
 @dataclass
-class CameraTrackingConfig(JsonModel):
-    """Bounded observation and framing policy; runtime arming grants motion authority."""
+class CameraSyncConfig(JsonModel):
+    """The live Audience-to-PTZ calibration lock click-to-frame aims with.
 
-    enabled: bool = False
-    analyze_audience: bool = True
-    analyze_ptz: bool = True
-    analysis_fps: float = 4.0
-    maximum_analysis_width: int = 960
-    minimum_confidence: float = 0.25
-    upper_body_only: bool = True
-    body_pose_envelope_enabled: bool = True
-    minimum_pose_joint_confidence: float = 0.20
-    minimum_match_iou: float = 0.12
-    maximum_center_distance: float = 0.18
-    maximum_missed_frames: int = 4
-    audience_region_filter_enabled: bool = True
-    audience_region_kinds: list[str] = field(
-        default_factory=lambda: ["stage", "front_stage", "altar", "podium"]
-    )
+    Stored under ``integrations.camera_tracking``; profiles saved while
+    subject tracking existed keep loading, their tracking settings ignored.
+    """
+
     relocalization_enabled: bool = True
-    # Relocalization is a slow drift guard for the fixed Audience camera, not
-    # the responsive subject-tracking loop.  Keep its SIFT pass deliberately
-    # light so tracking can remain armed during a service without starving UI.
+    # A slow drift guard for the fixed Audience camera; keep the SIFT pass light.
     relocalization_fps: float = 0.5
     relocalization_maximum_width: int = 640
     relocalization_stale_seconds: float = 4.0
-    scene_regions: list[CameraSceneRegion] = field(default_factory=list)
-    automation: PtzAutomationConfig = field(default_factory=PtzAutomationConfig)
+    automation: ClickToFrameConfig = field(default_factory=ClickToFrameConfig)
 
     def __post_init__(self) -> None:
-        self.analysis_fps = max(0.5, min(12.0, float(self.analysis_fps)))
-        self.maximum_analysis_width = max(320, min(1920, int(self.maximum_analysis_width)))
-        self.minimum_confidence = max(0.0, min(1.0, float(self.minimum_confidence)))
-        self.minimum_pose_joint_confidence = max(
-            0.05,
-            min(0.90, float(self.minimum_pose_joint_confidence)),
-        )
-        self.minimum_match_iou = max(0.0, min(1.0, float(self.minimum_match_iou)))
-        self.maximum_center_distance = max(
-            0.01,
-            min(1.0, float(self.maximum_center_distance)),
-        )
-        self.maximum_missed_frames = max(0, min(30, int(self.maximum_missed_frames)))
-        allowed_kinds = {"stage", "front_stage", "altar", "podium", "custom"}
-        self.audience_region_kinds = [
-            kind
-            for value in self.audience_region_kinds
-            if (kind := str(value).strip().casefold().replace(" ", "_")) in allowed_kinds
-        ]
-        if not self.audience_region_kinds:
-            self.audience_region_kinds = ["stage", "front_stage", "altar", "podium"]
         self.relocalization_fps = max(0.25, min(4.0, float(self.relocalization_fps)))
         self.relocalization_maximum_width = max(
             640,
@@ -832,7 +467,7 @@ class IntegrationConfig(JsonModel):
     scoreboard: ScoreboardConfig = field(default_factory=ScoreboardConfig)
     midi: MidiConfig = field(default_factory=MidiConfig)
     video: VideoConfig = field(default_factory=VideoConfig)
-    camera_tracking: CameraTrackingConfig = field(default_factory=CameraTrackingConfig)
+    camera_tracking: CameraSyncConfig = field(default_factory=CameraSyncConfig)
 
 
 @dataclass

@@ -1,19 +1,5 @@
-"""Observation-only person perception for Production Hub video sources."""
+"""PTZ geometry and click-to-frame: aim the camera from the Audience view."""
 
-from production_hub.tracking.models import (
-    NormalizedRect,
-    PersonCandidate,
-    TrackedSubject,
-    TrackingSnapshot,
-    TrackingState,
-)
-from production_hub.tracking.service import PersonTrackingService
+from production_hub.tracking.models import NormalizedRect
 
-__all__ = [
-    "NormalizedRect",
-    "PersonCandidate",
-    "PersonTrackingService",
-    "TrackedSubject",
-    "TrackingSnapshot",
-    "TrackingState",
-]
+__all__ = ["NormalizedRect"]

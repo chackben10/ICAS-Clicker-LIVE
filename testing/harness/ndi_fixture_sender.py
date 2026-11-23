@@ -15,8 +15,8 @@ from testing.harness.paths import OUTPUT_ROOT, TESTING_ROOT, VIDEO_TO_NDI_ROOT
 
 
 SOURCE_NAME = "Production Hub Test - Synthetic Audience"
-SINGLE_PERSON = TESTING_ROOT / "fixtures" / "tracking" / "single-person.png"
-TWO_PERSON = TESTING_ROOT / "fixtures" / "tracking" / "two-person-crossing.png"
+SINGLE_PERSON = TESTING_ROOT / "fixtures" / "ndi" / "single-person.png"
+TWO_PERSON = TESTING_ROOT / "fixtures" / "ndi" / "two-person-crossing.png"
 
 
 def build_bridge(output_dir: Path) -> Path:

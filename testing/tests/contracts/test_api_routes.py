@@ -26,8 +26,6 @@ def _route_path(path: str) -> str:
 
 def _request_kwargs(method: str, path: str) -> dict:
     payloads = {
-        "/api/camera/automation/configure": {"mode": "off"},
-        "/api/camera/automation/click-target": {"x": 0.5, "y": 0.5},
         "/auto-show": {"enabled": True},
         "/clicker-presentation-activation": {"enabled": True},
         "/presentation-focus-time": {"enabled": True},
@@ -107,11 +105,11 @@ def test_auth_cors_logging_and_secret_redaction_contracts() -> None:
         context.config.integrations.obs.password = "obs-contract-password"
         client = TestClient(create_app(context))
         try:
-            denied = client.post("/api/camera/automation/configure", json={"mode": "off"})
+            denied = client.post("/api/stream-deck/config", json={"revision": 0})
             assert denied.status_code == 401
             allowed = client.post(
-                "/api/camera/automation/configure",
-                json={"mode": "off"},
+                "/api/stream-deck/config",
+                json={"revision": 0},
                 headers={"X-Production-Hub-Token": "contract-token-value"},
             )
             assert allowed.status_code == 200
@@ -140,8 +138,9 @@ def test_invalid_missing_conflicting_and_malformed_route_inputs() -> None:
         try:
             assert client.post("/clicker-presentation-activation", json={}).status_code == 422
             assert client.post("/presentation-focus-time", json={}).status_code == 422
-            assert client.post("/api/camera/automation/configure", json={"mode": "unknown"}).status_code in {401, 422}
-            assert client.get("/api/camera/tracking/not-a-source").status_code == 404
+            # Subject tracking's endpoints were removed with it (2026-11).
+            assert client.get("/api/camera/tracking").status_code == 404
+            assert client.post("/api/camera/subject-tracking", json={"enabled": True}).status_code in {404, 405}
             assert client.post("/score", content=b"not-json", headers={"content-type": "application/json"}).status_code == 400
             current_revision = client.get("/score").json().get("revision", 0)
             conflict = client.post("/score", json={"expected_revision": current_revision + 10, "rows": []})
@@ -150,25 +149,16 @@ def test_invalid_missing_conflicting_and_malformed_route_inputs() -> None:
             context.video.shutdown()
 
 
-def test_camera_api_warms_analysis_without_granting_motion_authority() -> None:
+def test_camera_api_reports_camera_sync_without_moving_anything() -> None:
     with TemporaryDirectory() as temp_dir:
         context = build_context(Path(temp_dir))
-        context.config.api.require_token_for_privileged = False
-        tracking_activity: list[tuple[bool, str]] = []
-        calibration_activity: list[tuple[bool, str]] = []
-        context.video.set_tracking_activity = lambda active, *, owner: tracking_activity.append((active, owner))
-        context.video.set_calibration_activity = lambda active, *, owner: calibration_activity.append((active, owner))
         client = TestClient(create_app(context))
         try:
-            configured = client.post("/api/camera/automation/configure", json={"mode": "click"})
-            assert configured.status_code == 200
-            assert configured.json()["motionAuthority"] is False
-            assert tracking_activity[-1][0] is True
-            assert calibration_activity[-1][0] is True
-
-            disarmed = client.post("/api/camera/automation/disarm", json={})
-            assert disarmed.status_code == 200
-            assert tracking_activity[-1][0] is False
-            assert calibration_activity[-1][0] is False
+            response = client.get("/api/camera/calibration")
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["motionAuthority"] is False
+            assert payload["motionSafe"] is False
+            assert payload["state"]
         finally:
             context.video.shutdown()

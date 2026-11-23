@@ -10,7 +10,6 @@ from PySide6.QtGui import QImage
 class VideoSourceKey(StrEnum):
     AUDIENCE = "audience"
     PTZ = "ptz"
-    REPLAY = "replay"
 
 
 class VideoSourceState(StrEnum):

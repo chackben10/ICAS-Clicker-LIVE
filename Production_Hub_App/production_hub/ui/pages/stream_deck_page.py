@@ -181,7 +181,7 @@ class StreamDeckPage(QWidget):
             'Export setup also saves your edits and includes stream_deck.json as a layout backup. The Elgato profile contains the slot bindings, while Hub stores your button assignments.\n'
             '6. If Hub uses an access token, enter it in the plugin Connection Settings. Export again if the Hub port changes.\n'
             'Logo and macro source names are managed in Input Lists. Status on the deck shows connection problems.\n'
-            + ('The live input monitor and input-test mode above are development tools. Turn test mode off to send live cues.' if self.development_mode else 'Cue and Clear buttons perform live actions. Hardware rehearsal and input diagnostics are available in Production Hub Dev.')
+            + ('The live input monitor and input-test mode above are development tools. Turn test mode off to send live cues.' if self.development_mode else 'Cue and Clear buttons perform live actions. Hardware rehearsal and input diagnostics are available when Production Hub runs from source.')
         )
         helper.setObjectName('streamDeck_setupHelp')
         helper.setWordWrap(True)

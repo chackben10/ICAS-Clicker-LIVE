@@ -26,8 +26,9 @@ def test_stream_deck_state_and_atomic_configuration_contract() -> None:
             client = TestClient(create_app(context))
             state = client.get('/api/stream-deck/state').json()
             config = state['config']
-            assert config['slots'][21]['command'] == 'tracking'
-            assert state['tracking']['enabled'] is False
+            # PTZ Auto-Track was removed with subject tracking (2026-11).
+            assert config['slots'][21]['command'] == 'blank'
+            assert 'tracking' not in state
             # Reading status must not contact ProPresenter or OBS.
             context.propresenter.client.get = MagicMock(side_effect=AssertionError('unexpected network'))
             context.obs.client.call = MagicMock(side_effect=AssertionError('unexpected network'))
@@ -50,35 +51,6 @@ def test_stream_deck_state_and_atomic_configuration_contract() -> None:
             assert client.get('/api/stream-deck/state').status_code == 401
             assert client.post('/api/stream-deck/config', json={'revision': 2}).status_code == 401
             assert client.get('/api/stream-deck/state', headers={'X-Production-Hub-Token': 'deck-test-token'}).status_code == 200
-        finally:
-            context.video.shutdown()
-
-
-def test_tracking_desired_state_start_cancel_and_auth_contract() -> None:
-    with TemporaryDirectory() as temp:
-        context = build_context(Path(temp))
-        context.video.set_tracking_activity = MagicMock()
-        context.video.reconfigure_tracking = MagicMock()
-        context.ptz_automation.arm = MagicMock(return_value=(False, 'Waiting for fresh analysis'))
-        try:
-            with TestClient(create_app(context)) as client:
-                assert client.post('/api/camera/subject-tracking', json={'enabled': 'false'}).status_code == 422
-                response = client.post('/api/camera/subject-tracking', json={'enabled': True})
-                assert response.status_code == 200
-                assert response.json()['requested']
-                assert not response.json()['enabled']
-                first_task = context.subject_tracking_control._arm_task
-                assert client.post('/api/camera/subject-tracking', json={'enabled': True}).status_code == 200
-                assert context.subject_tracking_control._arm_task is first_task
-                response = client.post('/api/camera/subject-tracking', json={'enabled': False})
-                assert response.status_code == 200
-                assert not response.json()['requested']
-                assert not response.json()['motionAuthority']
-                assert context.config.integrations.camera_tracking.automation.mode == 'off'
-                assert context.subject_tracking_control._arm_task is None
-                assert context.config_repository.load_app_config().integrations.camera_tracking.automation.mode == 'off'
-                context.config.api.access_token = 'tracking-test-token'
-                assert client.post('/api/camera/subject-tracking', json={'enabled': True}).status_code == 401
         finally:
             context.video.shutdown()
 
@@ -160,68 +132,6 @@ def test_shipped_plugin_handles_elgato_registration_key_and_strip_events() -> No
     assert writes == [{'path': '/preset', 'method': 'POST', 'body': {'preset': 'camera'}}]
 
 
-def test_tracking_request_can_be_cancelled_from_another_server_loop() -> None:
-    import asyncio
-    import threading
-
-    with TemporaryDirectory() as temp:
-        context = build_context(Path(temp))
-        context.video.set_tracking_activity = MagicMock()
-        context.video.reconfigure_tracking = MagicMock()
-        context.ptz_automation.arm = MagicMock(return_value=(False, 'Waiting for fresh analysis'))
-        ready = threading.Event()
-        finish = threading.Event()
-        errors = []
-
-        def worker() -> None:
-            async def pending_start() -> None:
-                await context.subject_tracking_control.set_enabled(True)
-                ready.set()
-                while not finish.is_set():
-                    await asyncio.sleep(0.01)
-                await asyncio.sleep(0)
-            try:
-                asyncio.run(pending_start(), debug=True)
-            except Exception as exc:
-                errors.append(exc)
-                ready.set()
-
-        thread = threading.Thread(target=worker)
-        thread.start()
-        try:
-            assert ready.wait(3)
-            assert not errors
-            assert context.subject_tracking_control.requested()
-            asyncio.run(context.subject_tracking_control.set_enabled(False), debug=True)
-            assert not context.subject_tracking_control.requested()
-            assert context.subject_tracking_control._arm_task is None
-        finally:
-            finish.set()
-            thread.join(timeout=3)
-            context.video.shutdown()
-        assert not thread.is_alive()
-        assert not errors
-
-
-def test_failed_tracking_configuration_restores_memory_and_does_not_arm() -> None:
-    import asyncio
-
-    with TemporaryDirectory() as temp:
-        context = build_context(Path(temp))
-        context.video.set_tracking_activity = MagicMock()
-        original = context.config.integrations.camera_tracking
-        context.config_repository.save_runtime_app_config = MagicMock(side_effect=OSError('disk unavailable'))
-        try:
-            with pytest.raises(OSError):
-                asyncio.run(context.subject_tracking_control.set_enabled(True))
-            assert context.config.integrations.camera_tracking is original
-            assert not context.subject_tracking_control.requested()
-            assert context.subject_tracking_control._arm_task is None
-            assert not context.ptz_automation.armed
-        finally:
-            context.video.shutdown()
-
-
 def test_requested_operator_layout_and_blank_dials() -> None:
     config = StreamDeckConfig()
     expected = {
@@ -232,7 +142,7 @@ def test_requested_operator_layout_and_blank_dials() -> None:
         10: ('camera_clear', 'Camera'), 11: ('clear_slide', 'Clear Slide'),
         12: ('logo_clear', 'Service Logo'), 18: ('auto_show', 'Auto-Show'),
         19: ('clicker', 'Clicker Can Present'), 20: ('focus', 'Focus Time'),
-        21: ('tracking', 'PTZ Auto-Track'), 22: ('pads', 'Pads'),
+        22: ('pads', 'Pads'),
         23: ('macro', 'Run Macro'), 31: ('clear_pads', 'Clear Music'),
     }
     for index, slot in enumerate(config.slots):

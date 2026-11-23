@@ -50,7 +50,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from production_hub.core.config.models import CameraSceneRegion, SceneRegionPoint
 from production_hub.calibration.light_level import assess_camera_light
 from production_hub.calibration.mosaic import (
     CalibrationMosaic,
@@ -69,19 +68,12 @@ from production_hub.calibration.relocalization import qimage_to_bgr
 from production_hub.calibration.store import CalibrationRegistry
 from production_hub.ui.click_to_frame_blender import BlendJob, ClickToFrameBlender
 from production_hub.ui.pages.common import responsive_grid, run_background, scroll_page, title
-from production_hub.tracking.models import (
-    NormalizedRect,
-    TrackedSubject,
-    TrackingSnapshot,
-    TrackingState,
-)
-from production_hub.tracking.framing import FramingState
+from production_hub.tracking.models import NormalizedRect
 from production_hub.tracking.ptz_geometry import (
     PtzGeometryModel,
     PtzMotorPose,
     transform_reference_rect_to_live,
 )
-from production_hub.tracking.scene_regions import suggested_church_scene_regions
 from production_hub.video.models import VideoSourceKey, VideoSourceSnapshot
 
 
@@ -127,12 +119,6 @@ def _click_viewport_pixels(width: int, height: int) -> tuple[int, int, int, int]
     return left, top, right, bottom
 
 
-def running_from_source() -> bool:
-    """Production Hub Dev runs the source tree; the release is a frozen bundle."""
-
-    return not getattr(sys, "frozen", False)
-
-
 def crop_click_to_frame_image(image: QImage) -> QImage:
     if image.isNull():
         return QImage(image)
@@ -176,9 +162,6 @@ def click_live_rect_to_viewport(
 
 
 class VideoPreview(QFrame):
-    subject_clicked = Signal(int)
-    region_point_clicked = Signal(float, float)
-    region_clicked = Signal(str)
     calibration_marker_clicked = Signal(int)
     frame_target_clicked = Signal(float, float)
     frame_target_box_drawn = Signal(float, float, float, float)
@@ -214,19 +197,13 @@ class VideoPreview(QFrame):
         self.image_label.setMinimumSize(300, 168)
         layout.addWidget(self.image_label)
         self._image: QImage | None = None
-        self._subjects: tuple[TrackedSubject, ...] = ()
-        self._regions: tuple[CameraSceneRegion, ...] = ()
-        self._selected_region_id = ""
         self._calibration_markers: tuple[tuple[int, float, float], ...] = ()
         self._selected_calibration_marker_id = 0
-        self._draft_region: tuple[tuple[float, float], ...] = ()
-        self._region_drawing = False
         self._frame_target_mode = False
         self._frame_target_point: tuple[float, float] | None = None
         self._frame_target_bounds = None
         self._frame_drag_start: tuple[float, float] | None = None
         self._frame_drag_current: tuple[float, float] | None = None
-        self._tracked_highlights: tuple[NormalizedRect, ...] = ()
         self._frame_target_opacity = 1.0
         self._frame_target_fade_step = 0.05
         self._frame_target_fade_timer = QTimer(self)
@@ -299,41 +276,10 @@ class VideoPreview(QFrame):
     def clear(self, message: str) -> None:
         self.sequence = 0
         self._image = None
-        self._subjects = ()
-        self._tracked_highlights = ()
         self._calibration_markers = ()
         self._selected_calibration_marker_id = 0
         self.image_label.setPixmap(QPixmap())
         self.image_label.setText(message)
-
-    def set_tracked_highlights(self, bounds: tuple[NormalizedRect, ...]) -> None:
-        """Mark the people Subject Tracking is following.
-
-        Deliberately unlabelled. This is a small always-on-top window whose job
-        is to answer "is it on the right people?" at a glance; identifiers and
-        confidences belong on the Camera page, where there is room to read them.
-        """
-
-        selected = tuple(bounds)
-        if selected == self._tracked_highlights:
-            return
-        self._tracked_highlights = selected
-        self._render()
-
-    def set_subjects(self, subjects: tuple[TrackedSubject, ...]) -> None:
-        if subjects == self._subjects:
-            return
-        self._subjects = tuple(subjects)
-        self._render()
-
-    def set_regions(
-        self,
-        regions: tuple[CameraSceneRegion, ...],
-        selected_region_id: str = "",
-    ) -> None:
-        self._regions = tuple(regions)
-        self._selected_region_id = str(selected_region_id or "")
-        self._render()
 
     def set_calibration_markers(
         self,
@@ -344,24 +290,11 @@ class VideoPreview(QFrame):
         self._selected_calibration_marker_id = int(selected_marker_id)
         self._render()
 
-    def set_region_draft(
-        self,
-        points: tuple[tuple[float, float], ...],
-        *,
-        drawing: bool,
-    ) -> None:
-        self._draft_region = tuple(points)
-        self._region_drawing = bool(drawing)
-        self.setCursor(
-            Qt.CursorShape.CrossCursor if drawing else Qt.CursorShape.ArrowCursor
-        )
-        self._render()
-
     def set_frame_target_mode(self, enabled: bool) -> None:
         self._frame_target_mode = bool(enabled)
         self.setCursor(
             Qt.CursorShape.CrossCursor
-            if self._frame_target_mode or self._region_drawing
+            if self._frame_target_mode
             else Qt.CursorShape.ArrowCursor
         )
 
@@ -411,10 +344,6 @@ class VideoPreview(QFrame):
                     self._render()
                     event.accept()
                     return
-                if self._region_drawing:
-                    self.region_point_clicked.emit(x, y)
-                    event.accept()
-                    return
                 if self._calibration_markers:
                     marker_id, distance = min(
                         (
@@ -427,22 +356,6 @@ class VideoPreview(QFrame):
                         self.calibration_marker_clicked.emit(marker_id)
                         event.accept()
                         return
-                region_matches = [
-                    region
-                    for region in self._regions
-                    if region.enabled and self._region_contains(region, x, y)
-                ]
-                if region_matches:
-                    chosen_region = min(region_matches, key=self._region_area)
-                    self.region_clicked.emit(chosen_region.id)
-                    event.accept()
-                    return
-                matches = [item for item in self._subjects if item.bounds.contains(x, y)]
-                if matches:
-                    chosen = min(matches, key=lambda item: (item.bounds.area, -item.confidence))
-                    self.subject_clicked.emit(chosen.track_id)
-                    event.accept()
-                    return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
@@ -510,22 +423,6 @@ class VideoPreview(QFrame):
             return None
         return x, y
 
-    @staticmethod
-    def _region_contains(region: CameraSceneRegion, x: float, y: float) -> bool:
-        polygon = QPolygonF([QPointF(point.x, point.y) for point in region.points])
-        return polygon.containsPoint(QPointF(x, y), Qt.FillRule.OddEvenFill)
-
-    @staticmethod
-    def _region_area(region: CameraSceneRegion) -> float:
-        points = region.points
-        return abs(
-            sum(
-                point.x * points[(index + 1) % len(points)].y
-                - points[(index + 1) % len(points)].x * point.y
-                for index, point in enumerate(points)
-            )
-        ) / 2.0
-
     def resizeEvent(self, event) -> None:
         if self._aspect_ratio is not None:
             desired_height = self.heightForWidth(event.size().width())
@@ -549,94 +446,18 @@ class VideoPreview(QFrame):
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        if self._subjects:
-            painter = QPainter(pixmap)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            self._paint_regions(painter, pixmap)
-            self._paint_calibration_markers(painter, pixmap)
-            self._paint_frame_target(painter, pixmap)
-            self._paint_tracked_highlights(painter, pixmap)
-            for subject in self._subjects:
-                color = QColor("#ffb020" if subject.selected else "#25d0c8")
-                fill = QColor(color)
-                fill.setAlpha(35 if subject.selected else 18)
-                rect = QRectF(
-                    subject.bounds.x * pixmap.width(),
-                    subject.bounds.y * pixmap.height(),
-                    subject.bounds.width * pixmap.width(),
-                    subject.bounds.height * pixmap.height(),
-                )
-                painter.fillRect(rect, fill)
-                painter.setPen(QPen(color, 3 if subject.selected else 2))
-                painter.drawRoundedRect(rect, 4, 4)
-                label = f"S{subject.track_id}  {subject.confidence:.0%}"
-                label_rect = QRectF(rect.x(), max(0.0, rect.y() - 22), 100, 22)
-                painter.fillRect(label_rect, QColor(9, 11, 15, 210))
-                painter.setPen(color)
-                painter.drawText(
-                    label_rect.adjusted(5, 0, -3, 0),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    label,
-                )
-            painter.end()
-        elif (
-            self._regions
-            or self._draft_region
-            or self._calibration_markers
+        if (
+            self._calibration_markers
             or self._frame_target_point
             or self._frame_target_bounds is not None
-            or self._tracked_highlights
         ):
             painter = QPainter(pixmap)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            self._paint_regions(painter, pixmap)
             self._paint_calibration_markers(painter, pixmap)
             self._paint_frame_target(painter, pixmap)
-            self._paint_tracked_highlights(painter, pixmap)
             painter.end()
         self.image_label.setText("")
         self.image_label.setPixmap(pixmap)
-
-    def _paint_regions(self, painter: QPainter, pixmap: QPixmap) -> None:
-        for region in self._regions:
-            if not region.enabled:
-                continue
-            polygon = QPolygonF(
-                [
-                    QPointF(point.x * pixmap.width(), point.y * pixmap.height())
-                    for point in region.points
-                ]
-            )
-            color = QColor(region.color)
-            if not color.isValid():
-                color = QColor("#7c5cff")
-            fill = QColor(color)
-            selected = region.id == self._selected_region_id
-            fill.setAlpha(76 if selected else 30)
-            painter.setPen(QPen(color, 4 if selected else 2))
-            painter.setBrush(fill)
-            painter.drawPolygon(polygon)
-            label_point = polygon.boundingRect().topLeft() + QPointF(5, 5)
-            label_width = max(150, min(280, 14 + len(region.name) * 8))
-            label_rect = QRectF(label_point.x(), label_point.y(), label_width, 24)
-            painter.fillRect(label_rect, QColor(9, 11, 15, 205))
-            painter.setPen(color)
-            painter.drawText(
-                label_rect.adjusted(5, 0, -3, 0),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                region.name,
-            )
-        if self._draft_region:
-            points = [
-                QPointF(x * pixmap.width(), y * pixmap.height())
-                for x, y in self._draft_region
-            ]
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor("#ffffff"), 2, Qt.PenStyle.DashLine))
-            if len(points) >= 2:
-                painter.drawPolyline(QPolygonF(points))
-            for point in points:
-                painter.drawEllipse(point, 4, 4)
 
     def _paint_calibration_markers(self, painter: QPainter, pixmap: QPixmap) -> None:
         markers = sorted(
@@ -668,26 +489,6 @@ class VideoPreview(QFrame):
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 label,
             )
-
-    def _paint_tracked_highlights(self, painter: QPainter, pixmap: QPixmap) -> None:
-        if not self._tracked_highlights:
-            return
-        color = QColor("#ffd400")
-        fill = QColor(color)
-        fill.setAlpha(10)
-        color.setAlpha(170)
-        for bounds in self._tracked_highlights:
-            rect = QRectF(
-                bounds.x * pixmap.width(),
-                bounds.y * pixmap.height(),
-                bounds.width * pixmap.width(),
-                bounds.height * pixmap.height(),
-            )
-            if rect.width() <= 0 or rect.height() <= 0:
-                continue
-            painter.fillRect(rect, fill)
-            painter.setPen(QPen(color, 1))
-            painter.drawRoundedRect(rect, 4, 4)
 
     def _paint_frame_target(self, painter: QPainter, pixmap: QPixmap) -> None:
         color = QColor("#ff496c")
@@ -729,7 +530,6 @@ class ClickToFrameWindow(QWidget):
     """Small independent Audience view that never raises the main window."""
 
     visibility_changed = Signal(bool)
-    tracking_toggle_requested = Signal()
 
     def __init__(self, context) -> None:
         super().__init__(
@@ -740,8 +540,6 @@ class ClickToFrameWindow(QWidget):
         )
         self.context = context
         self.frame_provider = None
-        self.tracking_bounds_mapper = None
-        self.tracking_state_provider = None
         self._geometry_restored = False
         self._persisted_geometry: tuple[int, int, int, int] | None = None
         self._native_nonactivating_panel = False
@@ -756,9 +554,6 @@ class ClickToFrameWindow(QWidget):
         self.preview = VideoPreview("Waiting for Audience Cam", aspect_ratio=None)
         self.preview.set_frame_target_mode(True)
         layout.addWidget(self.preview, 1)
-        self.tracking_button = QPushButton("Enable Subject Tracking")
-        self.tracking_button.clicked.connect(self.tracking_toggle_requested.emit)
-        layout.addWidget(self.tracking_button)
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setInterval(125)
         self.refresh_timer.timeout.connect(self.refresh_frame)
@@ -903,8 +698,6 @@ class ClickToFrameWindow(QWidget):
             if provided is not None:
                 image, sequence = provided
                 self.preview.set_frame(image, sequence)
-            self.refresh_tracked_highlights()
-            self.refresh_tracking_button()
             return
         packet = self.context.video.frame(VideoSourceKey.AUDIENCE)
         snapshot = self.context.video.snapshot(VideoSourceKey.AUDIENCE)
@@ -912,51 +705,6 @@ class ClickToFrameWindow(QWidget):
             self.preview.set_frame(packet.image, packet.sequence)
         elif self.preview.sequence:
             self.preview.clear(snapshot.message or "No Audience video frame")
-        self.refresh_tracked_highlights()
-        self.refresh_tracking_button()
-
-    def refresh_tracked_highlights(self) -> None:
-        """Show who Subject Tracking is following, in the live Audience image.
-
-        Draw only fresh Audience observations matched to the supervisor's
-        locks. Its reference targets include motor-map error, parallax offsets,
-        and smoothing for control; projecting them back produces misplaced
-        boxes even when identity matching is correct.
-        """
-
-        automation = getattr(self.context, "ptz_automation", None)
-        if automation is None:
-            self.preview.set_tracked_highlights(())
-            return
-        snapshot = automation.snapshot()
-        if not snapshot.armed:
-            self.preview.set_tracked_highlights(())
-            return
-        now = time.monotonic()
-        highlights = tuple(
-            subject.bounds
-            for subject in snapshot.locked_audience_subjects
-            if 0.0 <= now - subject.last_seen_monotonic <= 2.0
-        )
-        if callable(self.tracking_bounds_mapper):
-            highlights = self.tracking_bounds_mapper(highlights)
-        self.preview.set_tracked_highlights(highlights)
-
-    def refresh_tracking_button(self) -> None:
-        if not callable(self.tracking_state_provider):
-            return
-        enabled, requested = self.tracking_state_provider()
-        if enabled:
-            self.tracking_button.setText("Disable Subject Tracking")
-            self.tracking_button.setStyleSheet(
-                "QPushButton { background: #126442; color: white; font-weight: 700; }"
-            )
-        elif requested:
-            self.tracking_button.setText("Cancel Starting Subject Tracking")
-            self.tracking_button.setStyleSheet("")
-        else:
-            self.tracking_button.setText("Enable Subject Tracking")
-            self.tracking_button.setStyleSheet("")
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -999,8 +747,6 @@ class CameraControlPage(QWidget):
                 click_visible=visible
             )
         )
-        self._pending_subject_arm_until = 0.0
-        self._syncing_automation_control = False
         self._calibration_output_buffer = ""
         self._calibration_spinner_index = 0
         self._post_calibration_lock_deadline = 0.0
@@ -1031,7 +777,6 @@ class CameraControlPage(QWidget):
         self._click_composite_relocalization_sequence = -1
         self._click_render_sequence = 0
         self._click_composite_reference_aligned = False
-        self._click_composite_highlight_mapping = None
         self._click_blender = ClickToFrameBlender()
         self._click_current_pose: PtzMotorPose | None = None
         self._click_pose_sequence = 0
@@ -1039,7 +784,6 @@ class CameraControlPage(QWidget):
         self._click_last_pose_poll_monotonic = 0.0
         self.status = QLabel("Ready")
         self.status.setObjectName("StatusText")
-        self._last_recording_state = False
         self._local_devices = []
         self.build()
         self.refresh_source_options(discover_ndi=False)
@@ -1060,18 +804,6 @@ class CameraControlPage(QWidget):
         if hasattr(self, "refresh_timer"):
             self._ensure_video_initialized()
             self._update_preview_activity(page_visible=True)
-            tracking_requested = (
-                self.context.config.integrations.camera_tracking.automation.mode
-                == "subject"
-            )
-            self.context.video.set_tracking_activity(
-                tracking_requested,
-                owner="camera_page",
-            )
-            self.context.ptz_automation.set_shadow_active(
-                False,
-                owner="camera_page",
-            )
             self._update_calibration_activity(page_visible=True)
             self.refresh_timer.start()
             self.refresh_video_status()
@@ -1086,7 +818,6 @@ class CameraControlPage(QWidget):
         if self.context.video.qt_initialized:
             return
         self.context.video.initialize_qt()
-        self._refresh_recording_controls()
         if hasattr(self, "source_type_boxes"):
             self.refresh_source_options(discover_ndi=False)
             # macOS may not publish the local-device list until its camera
@@ -1097,29 +828,9 @@ class CameraControlPage(QWidget):
                 lambda: self.refresh_source_options(discover_ndi=False),
             )
 
-    def _refresh_recording_controls(self) -> None:
-        """Match the recording controls to the recorder's current state.
-
-        Video services start lazily, so the diagnostics group is built before
-        the recorder exists. Re-evaluate once initialization finishes;
-        otherwise the buttons stay disabled for the rest of the session.
-        """
-        if not hasattr(self, "record_button"):
-            return
-        available = self.context.video.recording_available
-        pending = not self.context.video.qt_initialized
-        self.record_button.setEnabled(available)
-        self.replay_button.setEnabled(available)
-        self.recording_unavailable_label.setVisible(not available and not pending)
-
     def hideEvent(self, event) -> None:
         if hasattr(self, "refresh_timer"):
             self.refresh_timer.stop()
-            self.context.video.set_tracking_activity(False, owner="camera_page")
-            self.context.ptz_automation.set_shadow_active(
-                False,
-                owner="camera_page",
-            )
             self._update_preview_activity(page_visible=False)
             self._update_calibration_activity(page_visible=False)
         super().hideEvent(event)
@@ -1143,24 +854,15 @@ class CameraControlPage(QWidget):
         layout.addWidget(
             title(
                 "Camera Control",
-                "Choose the two video inputs, calibrate once, then move the camera and turn Subject Tracking on.",
+                "Choose the two video inputs, calibrate once, then click or drag on the Audience view to frame the PTZ.",
             )
         )
 
         layout.addWidget(self.video_group())
-        # Advanced calibration, tracking, drawing, and diagnostic widgets stay
-        # alive for the underlying services and review dialogs, but no longer
-        # crowd the normal volunteer workflow.
+        # The advanced calibration widgets stay alive for the review dialog,
+        # but do not crowd the normal volunteer workflow.
         self._advanced_calibration_group = self.camera_calibration_group()
-        self._advanced_tracking_group = self.tracking_group()
-        self._advanced_regions_group = self.scene_regions_group()
-        self._advanced_diagnostics_group = self.diagnostics_group()
         layout.addWidget(self.simple_camera_calibration_group())
-        layout.addWidget(self.ptz_automation_group())
-        if running_from_source():
-            # Production Hub Dev is where tracking is debugged; give it the
-            # diagnostic recorder the release hides from volunteers.
-            layout.addWidget(self._advanced_diagnostics_group)
         layout.addWidget(self.click_to_frame_group())
 
         layout.addWidget(
@@ -1755,7 +1457,6 @@ class CameraControlPage(QWidget):
 
     def request_camera_calibration(self) -> None:
         self._ensure_video_initialized()
-        self.context.ptz_automation.disarm("Camera calibration was requested")
         if self._calibration_process is not None and self._calibration_process.state() != QProcess.ProcessState.NotRunning:
             self.calibration_process_status.setText("Camera calibration is already running.")
             self.status.setText("Camera Sync calibration is already running.")
@@ -1993,7 +1694,7 @@ class CameraControlPage(QWidget):
             self.simple_calibration_indicator.setText("✓")
             self._set_simple_calibration_progress(
                 100,
-                "Camera Sync locked and ready for Subject Tracking and Click to Frame",
+                "Camera Sync locked and ready for Click to Frame",
             )
             self.status.setText("Camera Sync is locked and ready.")
             QTimer.singleShot(5000, self._release_post_calibration_lock)
@@ -2035,9 +1736,6 @@ class CameraControlPage(QWidget):
         else:
             self.ptz_preview = preview
             self.ptz_detail = detail
-        preview.subject_clicked.connect(
-            lambda track_id, key=source: self.toggle_tracked_subject(key, track_id)
-        )
 
         config = self.context.config.integrations.video
         selected_type = self.context.video.source_type(source)
@@ -2090,236 +1788,6 @@ class CameraControlPage(QWidget):
         self.source_type_changed(source)
         return panel
 
-    def tracking_group(self) -> QGroupBox:
-        group = QGroupBox("Stage-Aware Person Detection")
-        layout = QVBoxLayout(group)
-        explanation = QLabel(
-            "Apple Vision detects and associates people. Audience detections are admitted only "
-            "inside enabled Stage, Front Stage, Altar, or Podium drawings. Click a subject box "
-            "to select or deselect it; orange boxes are selected."
-        )
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
-
-        config = self.context.config.integrations.camera_tracking
-        controls = QHBoxLayout()
-        self.tracking_enabled = QCheckBox("Enable person detection")
-        self.tracking_enabled.setChecked(config.enabled)
-        self.tracking_audience = QCheckBox("Analyze Audience")
-        self.tracking_audience.setChecked(config.analyze_audience)
-        self.tracking_ptz = QCheckBox("Analyze PTZ")
-        self.tracking_ptz.setChecked(config.analyze_ptz)
-        self.tracking_rate = QComboBox()
-        for rate in (2.0, 4.0, 6.0, 8.0):
-            self.tracking_rate.addItem(f"{rate:g} fps/source", rate)
-        rate_index = self.tracking_rate.findData(float(config.analysis_fps))
-        if rate_index < 0:
-            self.tracking_rate.addItem(
-                f"{config.analysis_fps:g} fps/source",
-                float(config.analysis_fps),
-            )
-            rate_index = self.tracking_rate.count() - 1
-        self.tracking_rate.setCurrentIndex(rate_index)
-        controls.addWidget(self.tracking_enabled)
-        controls.addWidget(self.tracking_audience)
-        controls.addWidget(self.tracking_ptz)
-        controls.addWidget(QLabel("Analysis rate"))
-        controls.addWidget(self.tracking_rate)
-        controls.addStretch()
-        layout.addLayout(controls)
-
-        selection = QHBoxLayout()
-        self.select_all_subject_buttons: dict[VideoSourceKey, QPushButton] = {}
-        for label, source in (
-            ("Select All Detected · Audience", VideoSourceKey.AUDIENCE),
-            ("Select All Detected · PTZ", VideoSourceKey.PTZ),
-        ):
-            button = QPushButton(label)
-            button.setEnabled(False)
-            button.clicked.connect(
-                lambda _checked=False, key=source: self.select_all_tracked_subjects(key)
-            )
-            self.select_all_subject_buttons[source] = button
-            selection.addWidget(button)
-        clear = QPushButton("Clear Subject Selection")
-        clear.clicked.connect(self.clear_tracked_subjects)
-        selection.addWidget(clear)
-        selection.addStretch()
-        layout.addLayout(selection)
-
-        self.tracking_summary = QLabel("Person detection is disabled")
-        self.tracking_summary.setWordWrap(True)
-        layout.addWidget(self.tracking_summary)
-        self.tracking_enabled.toggled.connect(self.update_tracking_config)
-        self.tracking_audience.toggled.connect(self.update_tracking_config)
-        self.tracking_ptz.toggled.connect(self.update_tracking_config)
-        self.tracking_rate.currentIndexChanged.connect(self.update_tracking_config)
-        return group
-
-    def ptz_automation_group(self) -> QGroupBox:
-        group = QGroupBox("Automation")
-        layout = QVBoxLayout(group)
-        explanation = QLabel(
-            "Move and zoom the PTZ until the intended speaker or group is in frame, then turn Subject Tracking on. The Tenveo Auto Focus button toggles tracking; other manual PTZ, lens, preset, VISCA, or click-to-frame commands turn it off."
-        )
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
-        controls = QHBoxLayout()
-        controls.addWidget(QLabel("Mode"))
-        self.automation_mode = QComboBox()
-        self.automation_mode.addItem("Off", "off")
-        self.automation_mode.addItem("Subject Tracking", "subject")
-        controls.addWidget(self.automation_mode)
-        # Here, beside Mode, so an operator can fall back mid-service: the
-        # person-detection group it used to sit in is not on the page.
-        self.improved_tracking = QCheckBox("Improved subject tracking")
-        self.improved_tracking.setObjectName("improved_subject_tracking")
-        self.improved_tracking.setToolTip(
-            "Smoother pursuit, controlled zoom-out for fast movers, steadier headroom, "
-            "a calm hold while the subject stands still, and stricter identity. "
-            "Turn off to return to the earlier tracking immediately."
-        )
-        self.improved_tracking.setChecked(
-            self.context.config.integrations.camera_tracking.automation.improved_tracking_enabled
-        )
-        self.improved_tracking.toggled.connect(self.update_tracking_config)
-        controls.addWidget(self.improved_tracking)
-        controls.addStretch()
-        layout.addLayout(controls)
-        self.automation_summary = QLabel("Off · manual camera control")
-        self.automation_summary.setWordWrap(True)
-        layout.addWidget(self.automation_summary)
-        self.automation_mode.currentIndexChanged.connect(self._automation_mode_changed)
-        self._sync_automation_control()
-        return group
-
-    def _automation_mode_changed(self, _value=None) -> None:
-        if self._syncing_automation_control:
-            return
-        self.set_subject_tracking_enabled(
-            str(self.automation_mode.currentData() or "off") == "subject"
-        )
-
-    def subject_tracking_enabled(self) -> bool:
-        return bool(
-            self.context.ptz_automation.armed
-            and self.context.config.integrations.camera_tracking.automation.mode == "subject"
-        )
-
-    def subject_tracking_requested(self) -> bool:
-        return bool(
-            self.subject_tracking_enabled()
-            or self._pending_subject_arm_until > 0.0
-            or self.context.ptz_automation.arm_requested
-        )
-
-    def set_subject_tracking_enabled(
-        self,
-        enabled: bool,
-        *,
-        show_errors: bool = True,
-    ) -> tuple[bool, str]:
-        enabled = bool(enabled)
-        if enabled:
-            self._ensure_video_initialized()
-        if not enabled:
-            self._pending_subject_arm_until = 0.0
-            self.context.ptz_automation.disarm("Subject Tracking was turned off")
-            self.context.video.set_tracking_activity(False, owner="subject_toggle")
-        current = self.context.config.integrations.camera_tracking
-        config = type(current).from_dict(current.to_dict())
-        config.enabled = True
-        config.analyze_ptz = True
-        config.analyze_audience = True
-        config.automation.mode = "subject" if enabled else "off"
-        config.automation.podium_zoom_enabled = True
-        config.__post_init__()
-        self._save_tracking_config(config)
-        self.context.ptz_automation.set_shadow_active(False, owner="camera_page")
-        if not enabled:
-            self.status.setText("Subject Tracking is off. Manual camera control is available.")
-            self._sync_automation_control()
-            return True, "Subject Tracking is off"
-
-        # Start analysis before attempting to arm. If frames are not analyzed
-        # yet, this temporary owner remains active during the bounded retry.
-        self.context.video.set_tracking_activity(True, owner="subject_toggle")
-        ok, message = self.context.ptz_automation.arm()
-        if ok:
-            self._pending_subject_arm_until = 0.0
-            self.context.video.set_tracking_activity(False, owner="subject_toggle")
-            self.status.setText("Subject Tracking is on.")
-            self._sync_automation_control()
-            return True, message
-        if self._subject_start_retryable(message):
-            self._pending_subject_arm_until = time.monotonic() + 6.0
-            self.status.setText(
-                "Starting person detection… Subject Tracking will turn on automatically."
-            )
-            self._sync_automation_control(requested=True)
-            return True, "Subject Tracking is starting"
-
-        self._pending_subject_arm_until = 0.0
-        self.context.video.set_tracking_activity(False, owner="subject_toggle")
-        config.automation.mode = "off"
-        self._save_tracking_config(config)
-        self.status.setText(message)
-        self._sync_automation_control()
-        if show_errors:
-            QMessageBox.warning(self, "Subject Tracking Could Not Start", message)
-        return False, message
-
-    def continue_pending_subject_arm(self) -> None:
-        if self._pending_subject_arm_until <= 0.0:
-            return
-        if time.monotonic() > self._pending_subject_arm_until:
-            self._pending_subject_arm_until = 0.0
-            self.set_subject_tracking_enabled(False, show_errors=False)
-            self.status.setText(
-                "Subject Tracking could not start because camera analysis was not ready."
-            )
-            return
-        ok, message = self.context.ptz_automation.arm()
-        if ok:
-            self._pending_subject_arm_until = 0.0
-            self.context.video.set_tracking_activity(False, owner="subject_toggle")
-            self.status.setText("Subject Tracking is on.")
-        elif not self._subject_start_retryable(message):
-            self._pending_subject_arm_until = 0.0
-            self.context.video.set_tracking_activity(False, owner="subject_toggle")
-            self.set_subject_tracking_enabled(False, show_errors=False)
-            self.status.setText(message)
-
-    @staticmethod
-    def _subject_start_retryable(message: str) -> bool:
-        return any(
-            text in message
-            for text in (
-                "fresh analysis",
-                "calibration is not locked",
-                "does not have a fresh frame",
-            )
-        )
-
-    def _sync_automation_control(self, *, requested: bool = False) -> None:
-        if not hasattr(self, "automation_mode"):
-            return
-        active = self.subject_tracking_enabled()
-        wants_tracking = requested or self._pending_subject_arm_until > 0.0 or active
-        wants_tracking = wants_tracking or self.context.ptz_automation.arm_requested
-        self._syncing_automation_control = True
-        self.automation_mode.setCurrentIndex(1 if wants_tracking else 0)
-        self._syncing_automation_control = False
-
-    def update_ptz_automation_config(self, _value=None) -> None:
-        self._automation_mode_changed(_value)
-
-    def arm_ptz_automation(self) -> None:
-        self.set_subject_tracking_enabled(True)
-
-    def disarm_ptz_automation(self) -> None:
-        self.set_subject_tracking_enabled(False)
-
     def click_to_frame_group(self) -> QGroupBox:
         group = QGroupBox("Click to Frame")
         layout = QVBoxLayout(group)
@@ -2365,23 +1833,8 @@ class CameraControlPage(QWidget):
         self.click_to_frame_window.frame_provider = (
             self._click_to_frame_composite_frame
         )
-        self.click_to_frame_window.tracking_bounds_mapper = self._click_to_frame_highlight_bounds
-        self.click_to_frame_window.tracking_state_provider = lambda: (
-            self.subject_tracking_enabled(),
-            self.subject_tracking_requested(),
-        )
-        self.click_to_frame_window.tracking_toggle_requested.connect(
-            self.toggle_subject_tracking_from_click_window
-        )
         self.reload_click_to_frame_mosaic()
         return group
-
-    def toggle_subject_tracking_from_click_window(self) -> None:
-        self.set_subject_tracking_enabled(
-            not self.subject_tracking_requested(),
-            show_errors=False,
-        )
-        self.click_to_frame_window.refresh_tracking_button()
 
     def reload_click_to_frame_mosaic(self) -> None:
         """Load or lazily build the extended click-to-frame calibration view."""
@@ -2536,21 +1989,7 @@ class CameraControlPage(QWidget):
         self._click_composite_relocalization_sequence = -1
         self._click_composite_last_render_monotonic = 0.0
         self._click_composite_reference_aligned = False
-        self._click_composite_highlight_mapping = None
         self._click_composite_image = None
-
-    def _click_to_frame_highlight_bounds(
-        self, bounds: tuple[NormalizedRect, ...],
-    ) -> tuple[NormalizedRect, ...]:
-        if self._click_mosaic is None:
-            return bounds
-        mapping = self._click_composite_highlight_mapping
-        if not self._click_composite_reference_aligned or mapping is None:
-            return ()
-        return tuple(
-            projected for item in bounds
-            if (projected := click_live_rect_to_viewport(item, *mapping)) is not None
-        )
 
     def _click_to_frame_composite_frame(self) -> tuple[QImage, int] | None:
         packet = self.context.video.frame(VideoSourceKey.AUDIENCE)
@@ -2763,10 +2202,6 @@ class CameraControlPage(QWidget):
         )
         self._click_composite_last_render_monotonic = now
         self._click_composite_reference_aligned = reference_aligned
-        self._click_composite_highlight_mapping = (
-            (live_x, live_y, alpha, (packet.image.width(), packet.image.height()))
-            if reference_aligned else None
-        )
         self._click_composite_image = composite
         self._click_render_sequence += 1
         return QImage(composite), self._click_render_sequence
@@ -2944,10 +2379,6 @@ class CameraControlPage(QWidget):
         )
         if calibration_running:
             return
-        automation = self.context.ptz_automation.snapshot()
-        if automation.armed and automation.actual_pose is not None:
-            self._set_click_current_pose(automation.actual_pose)
-            return
         now = time.monotonic()
         if (
             self._click_pose_polling
@@ -3001,7 +2432,6 @@ class CameraControlPage(QWidget):
         width: float,
         height: float,
     ) -> None:
-        self.set_subject_tracking_enabled(False, show_errors=False)
         target_bounds = (
             NormalizedRect(x, y, width, height)
             if width >= 0.015 and height >= 0.015
@@ -3064,9 +2494,9 @@ class CameraControlPage(QWidget):
                         "Camera Sync could not match the current Audience frame. "
                         "Keep the Audience view clear and run Calibrate Camera Sync again if either camera moved."
                     )
-                command = self.context.ptz_automation.frame_live_target
+                command = self.context.click_to_frame.frame_live_target
             else:
-                command = self.context.ptz_automation.frame_panorama_target
+                command = self.context.click_to_frame.frame_panorama_target
             framed_pose = await asyncio.to_thread(
                 command,
                 reference_x,
@@ -3076,8 +2506,7 @@ class CameraControlPage(QWidget):
             )
             return (
                 f"PTZ framed at {framed_pose.pan:04X}/{framed_pose.tilt:04X}/"
-                f"{framed_pose.zoom:03X}. "
-                "Subject Tracking is off."
+                f"{framed_pose.zoom:03X}."
             )
 
         def done(ok: bool, message: str) -> None:
@@ -3103,7 +2532,7 @@ class CameraControlPage(QWidget):
 
     def _set_click_to_frame_status(self, message: str) -> None:
         self.click_to_frame_status.setText(message)
-        self.click_to_frame_window.tracking_button.setToolTip(message)
+        self.click_to_frame_window.preview.setToolTip(message)
 
     def show_click_to_frame_window(self) -> None:
         self._ensure_video_initialized()
@@ -3158,160 +2587,20 @@ class CameraControlPage(QWidget):
         self.click_to_frame_preview.set_frame_target(None, None)
         self.click_to_frame_window.preview.set_frame_target(None, None)
 
-    def scene_regions_group(self) -> QGroupBox:
-        group = QGroupBox("Phase 3C · Calibrated Scene Planes")
-        layout = QVBoxLayout(group)
-        explanation = QLabel(
-            "Define Stage, Front of Stage, Altar, podium, and audience planes against the "
-            "approved calibration reference. When Audience Cam drifts, locked planes move "
-            "with the live image automatically."
-        )
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
-        self._region_draft_points: list[tuple[float, float]] = []
-        self._region_draft_name = ""
-        self._region_draft_kind = "custom"
-        self._region_draft_color = "#7c5cff"
-        self._region_replacing_id = ""
-        self._region_editor_coordinate_space = "reference"
-        self._updating_region_list = False
-        self.region_summary = QLabel("No scene drawings saved")
-        self.region_summary.setWordWrap(True)
-        layout.addWidget(self.region_summary)
-        open_editor = QPushButton("Open Scene Drawing Review…")
-        open_editor.clicked.connect(self.open_scene_region_editor)
-        layout.addWidget(open_editor)
-        self._build_scene_region_dialog()
-        self.reload_scene_regions()
-        self._update_region_drawing_controls()
-        return group
-
-    def _build_scene_region_dialog(self) -> None:
-        self.scene_region_dialog = QDialog(self)
-        self.scene_region_dialog.setWindowTitle("Production Hub · Calibrated Scene Plane Review")
-        self.scene_region_dialog.setModal(False)
-        self.scene_region_dialog.resize(1420, 860)
-        self.scene_region_dialog.setMinimumSize(960, 640)
-        root = QVBoxLayout(self.scene_region_dialog)
-        heading = QLabel("Calibrated Scene Planes · Audience Camera")
-        heading.setObjectName("PageTitle")
-        root.addWidget(heading)
-        explanation = QLabel(
-            "Planes are stored against the approved Audience reference—not the camera's current "
-            "pixel position. A locked live view is automatically converted back to that reference."
-        )
-        explanation.setWordWrap(True)
-        root.addWidget(explanation)
-        self.region_coordinate_summary = QLabel("Loading calibration coordinate space…")
-        self.region_coordinate_summary.setWordWrap(True)
-        root.addWidget(self.region_coordinate_summary)
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        self.region_editor_preview = VideoPreview("Connect Audience Cam to review scene drawings")
-        self.region_editor_preview.setMinimumSize(700, 394)
-        left_layout.addWidget(self.region_editor_preview, 1)
-        self.region_instructions = QLabel(
-            "Select a drawing to review it, or choose Draw New Region and click at least three boundary points."
-        )
-        self.region_instructions.setWordWrap(True)
-        left_layout.addWidget(self.region_instructions)
-        splitter.addWidget(left)
-
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(8, 0, 0, 0)
-        list_heading = QLabel("Saved Drawings")
-        list_heading.setObjectName("CardTitle")
-        right_layout.addWidget(list_heading)
-        self.region_show_selected_only = QCheckBox("Show only selected drawing")
-        self.region_show_selected_only.setChecked(True)
-        self.region_show_selected_only.setToolTip(
-            "Turn this off to compare every visible drawing at once."
-        )
-        self.region_show_selected_only.toggled.connect(
-            lambda _checked: self.scene_region_selection_changed(
-                self.region_list.currentItem()
-            )
-        )
-        right_layout.addWidget(self.region_show_selected_only)
-        self.region_list = QListWidget()
-        self.region_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.region_list.itemChanged.connect(self.scene_region_enabled_changed)
-        self.region_list.currentItemChanged.connect(self.scene_region_selection_changed)
-        right_layout.addWidget(self.region_list, 1)
-
-        suggestions = QPushButton("Add / Restore Stage Starting Drawings")
-        suggestions.clicked.connect(self.add_suggested_scene_regions)
-        right_layout.addWidget(suggestions)
-        manage = QGridLayout()
-        new_region = QPushButton("Draw New Region…")
-        new_region.clicked.connect(self.begin_scene_region)
-        redraw = QPushButton("Redraw Selected")
-        redraw.clicked.connect(self.redraw_scene_region)
-        rename = QPushButton("Rename Selected")
-        rename.clicked.connect(self.rename_scene_region)
-        delete = QPushButton("Delete Selected")
-        delete.clicked.connect(self.delete_scene_region)
-        manage.addWidget(new_region, 0, 0)
-        manage.addWidget(redraw, 0, 1)
-        manage.addWidget(rename, 1, 0)
-        manage.addWidget(delete, 1, 1)
-        right_layout.addLayout(manage)
-
-        drawing = QGridLayout()
-        self.region_undo_button = QPushButton("Undo Point")
-        self.region_undo_button.clicked.connect(self.undo_scene_region_point)
-        self.region_finish_button = QPushButton("Finish Drawing")
-        self.region_finish_button.clicked.connect(self.finish_scene_region)
-        self.region_cancel_button = QPushButton("Cancel Drawing")
-        self.region_cancel_button.clicked.connect(self.cancel_scene_region)
-        drawing.addWidget(self.region_undo_button, 0, 0)
-        drawing.addWidget(self.region_finish_button, 0, 1)
-        drawing.addWidget(self.region_cancel_button, 1, 0, 1, 2)
-        right_layout.addLayout(drawing)
-        right_layout.addStretch()
-        close = QPushButton("Close Review")
-        close.clicked.connect(self.scene_region_dialog.close)
-        right_layout.addWidget(close)
-        splitter.addWidget(right)
-        splitter.setSizes([1040, 340])
-        splitter.setStretchFactor(0, 1)
-        root.addWidget(splitter, 1)
-
-        self.region_editor_preview.region_point_clicked.connect(self.add_scene_region_point)
-        self.region_editor_preview.region_clicked.connect(self.select_scene_region_from_preview)
-        self.scene_region_dialog.finished.connect(self._scene_region_dialog_finished)
-
-    def open_scene_region_editor(self) -> None:
-        self._sync_region_editor_frame()
-        self.reload_scene_regions()
-        self.scene_region_dialog.show()
-        self.scene_region_dialog.raise_()
-        self.scene_region_dialog.activateWindow()
-        self._update_calibration_activity()
-
-    def _scene_region_dialog_finished(self, _result: int) -> None:
-        self.cancel_scene_region(update_status=False)
-        self._update_calibration_activity()
-
     def _update_calibration_activity(
         self,
         *,
         page_visible: bool | None = None,
         click_visible: bool | None = None,
     ) -> None:
-        if not hasattr(self, "scene_region_dialog"):
+        if not hasattr(self, "camera_calibration_dialog"):
             return
         calibration_process_running = (
             self._calibration_process is not None
             and self._calibration_process.state() != QProcess.ProcessState.NotRunning
         )
         active = (
-            self.scene_region_dialog.isVisible()
-            or self.camera_calibration_dialog.isVisible()
+            self.camera_calibration_dialog.isVisible()
             or calibration_process_running
             or (
                 self.isVisible() if page_visible is None else bool(page_visible)
@@ -3324,94 +2613,10 @@ class CameraControlPage(QWidget):
         )
         self.context.video.set_calibration_activity(active)
 
-    def _sync_region_editor_frame(self) -> None:
-        image = self.audience_preview.image
-        lock = self.context.video.relocalization.snapshot()
-        review = load_active_calibration_review(self.context.paths.root)
-        if image is not None and lock.state == RelocalizationState.LOCKED:
-            self._region_editor_coordinate_space = "live"
-            self.region_editor_preview.set_frame(image, self.audience_preview.sequence)
-            self.region_coordinate_summary.setText(
-                f"Live stabilized coordinates · {lock.inliers} landmark inliers · "
-                f"{lock.median_error_pixels:.2f}px. Drawings will be converted to the approved reference."
-            )
-        elif review is not None:
-            reference = QImage(str(review.audience_image_path))
-            if not reference.isNull():
-                self._region_editor_coordinate_space = "reference"
-                self._calibration_frame_sequence += 1
-                self.region_editor_preview.set_frame(
-                    reference,
-                    self._calibration_frame_sequence,
-                )
-                self.region_coordinate_summary.setText(
-                    "Saved calibration reference coordinates · live lock is unavailable or degraded."
-                )
-        elif image is not None:
-            self._region_editor_coordinate_space = "reference"
-            self.region_editor_preview.set_frame(image, self.audience_preview.sequence)
-            self.region_coordinate_summary.setText(
-                "Uncalibrated fallback coordinates · approve a calibration before automation."
-            )
-        selected_id = ""
-        if self.region_list.currentItem() is not None:
-            selected_id = str(
-                self.region_list.currentItem().data(Qt.ItemDataRole.UserRole) or ""
-            )
-        self.region_editor_preview.set_regions(
-            self._editor_regions_for_selection(selected_id),
-            selected_region_id=selected_id,
-        )
-
-    def select_scene_region_from_preview(self, region_id: str) -> None:
-        for index in range(self.region_list.count()):
-            item = self.region_list.item(index)
-            if str(item.data(Qt.ItemDataRole.UserRole) or "") == region_id:
-                self.region_list.setCurrentItem(item)
-                return
-
-    def diagnostics_group(self) -> QGroupBox:
-        group = QGroupBox("Video Diagnostics and Replay")
-        layout = QVBoxLayout(group)
-        self.video_summary = QLabel("Initializing video services…")
-        self.video_summary.setWordWrap(True)
-        layout.addWidget(self.video_summary)
-
-        controls = QHBoxLayout()
-        self.record_button = QPushButton("Start Diagnostic Recording")
-        self.record_button.clicked.connect(self.toggle_recording)
-        self.replay_button = QPushButton("Replay Recording…")
-        self.replay_button.clicked.connect(self.choose_replay)
-        replay_button = self.replay_button
-        stop_replay_button = QPushButton("Stop Replay")
-        stop_replay_button.clicked.connect(self.context.video.stop_replay)
-        reveal_button = QPushButton("Show Recordings")
-        reveal_button.clicked.connect(self.reveal_recordings)
-        controls.addWidget(self.record_button)
-        controls.addWidget(replay_button)
-        controls.addWidget(stop_replay_button)
-        controls.addStretch()
-        controls.addWidget(reveal_button)
-        layout.addLayout(controls)
-
-        self.recording_unavailable_label = QLabel(
-            "Recording/replay is unavailable because Qt Multimedia could not initialize."
-        )
-        self.recording_unavailable_label.setWordWrap(True)
-        layout.addWidget(self.recording_unavailable_label)
-        self._refresh_recording_controls()
-
-        self.replay_preview = VideoPreview("No diagnostic replay loaded")
-        layout.addWidget(self.replay_preview)
-        self.replay_detail = QLabel("Replay stopped")
-        layout.addWidget(self.replay_detail)
-        return group
-
     def refresh_video_status(self) -> None:
         for source, preview, detail in (
             (VideoSourceKey.AUDIENCE, self.audience_preview, self.audience_detail),
             (VideoSourceKey.PTZ, self.ptz_preview, self.ptz_detail),
-            (VideoSourceKey.REPLAY, self.replay_preview, self.replay_detail),
         ):
             packet = self.context.video.frame(source)
             snapshot = self.context.video.snapshot(source)
@@ -3425,65 +2630,15 @@ class CameraControlPage(QWidget):
         if click_frame is not None:
             click_image, click_sequence = click_frame
             self.click_to_frame_preview.set_frame(click_image, click_sequence)
-        self.click_to_frame_window.refresh_tracking_button()
-
-        audience_tracking = self.context.video.tracking.snapshot(VideoSourceKey.AUDIENCE)
-        ptz_tracking = self.context.video.tracking.snapshot(VideoSourceKey.PTZ)
-        # Keep the normal operator page visually quiet; analysis continues
-        # without subject boxes or calibration markers over the live feeds.
-        self.audience_preview.set_subjects(())
-        self.ptz_preview.set_subjects(())
-        self.audience_preview.set_regions(())
-        if self.scene_region_dialog.isVisible():
-            self._sync_region_editor_frame()
         if (
             self.camera_calibration_dialog.isVisible()
             and self.calibration_use_live_images.isChecked()
         ):
             self._update_calibration_review_images()
-        for source, snapshot, label in (
-            (VideoSourceKey.AUDIENCE, audience_tracking, "Audience"),
-            (VideoSourceKey.PTZ, ptz_tracking, "PTZ"),
-        ):
-            button = self.select_all_subject_buttons[source]
-            count = len(snapshot.subjects) if snapshot.state == TrackingState.RUNNING else 0
-            button.setText(f"Select All Detected · {label} ({count})")
-            button.setEnabled(count > 0)
-        self.tracking_summary.setText(
-            "Audience: "
-            f"{self.format_tracking_status(audience_tracking)} · PTZ: "
-            f"{self.format_tracking_status(ptz_tracking)}"
-        )
         relocalization = self.context.video.relocalization.snapshot()
         self.calibration_lock_summary.setText(
             self.format_relocalization_status(relocalization)
         )
-        self.continue_pending_subject_arm()
-        automation = self.context.ptz_automation.snapshot()
-        if (
-            not automation.armed
-            and self._pending_subject_arm_until <= 0.0
-            and not self.context.ptz_automation.arm_requested
-            and self.context.config.integrations.camera_tracking.automation.mode == "subject"
-        ):
-            # External VISCA, manual controls, target loss, and safety blocks
-            # all disarm in the service. Persist that as the one visible Off
-            # state so every control surface agrees.
-            self.set_subject_tracking_enabled(False, show_errors=False)
-            automation = self.context.ptz_automation.snapshot()
-        decision = automation.decision
-        pose_text = ""
-        if decision is not None and decision.desired_pose is not None:
-            desired = decision.desired_pose
-            pose_text = (
-                f" · recommendation {desired.pan:04X}/{desired.tilt:04X}/{desired.zoom:03X}"
-            )
-        authority = "Tracking ON" if automation.motion_authority else "Off"
-        decision_text = decision.reason if decision is not None else automation.message
-        self.automation_summary.setText(
-            f"{authority} · {decision_text}{pose_text}"
-        )
-        self._sync_automation_control()
         self.floating_click_button.setText(
             "Hide Floating Click-to-Frame Window"
             if self.click_to_frame_window.isVisible()
@@ -3498,19 +2653,6 @@ class CameraControlPage(QWidget):
         for source in (VideoSourceKey.AUDIENCE, VideoSourceKey.PTZ):
             if self.source_type_boxes[source].currentData() == "ndi":
                 self._add_discovered_ndi_sources(self.source_selectors[source])
-
-        audience = self.context.video.snapshot(VideoSourceKey.AUDIENCE)
-        ptz = self.context.video.snapshot(VideoSourceKey.PTZ)
-        ndi_version = self.context.video.ndi_runtime_version
-        recording = self.context.video.recorder.recording
-        recording_text = "recording" if recording else "not recording"
-        self.video_summary.setText(
-            f"NDI {ndi_version} · Audience {audience.state.value} · PTZ {ptz.state.value} · {recording_text}. "
-            "Pixel conversion and encoding work is bounded and isolated from the UI thread."
-        )
-        if recording != self._last_recording_state:
-            self._last_recording_state = recording
-            self.record_button.setText("Stop Diagnostic Recording" if recording else "Start Diagnostic Recording")
 
     @staticmethod
     def format_video_status(snapshot: VideoSourceSnapshot) -> str:
@@ -3527,20 +2669,6 @@ class CameraControlPage(QWidget):
         if snapshot.message and snapshot.message != "Receiving video":
             parts.append(snapshot.message)
         return " · ".join(parts)
-
-    @staticmethod
-    def format_tracking_status(snapshot: TrackingSnapshot) -> str:
-        if snapshot.state != TrackingState.RUNNING:
-            detail = snapshot.message
-            if snapshot.last_error and snapshot.last_error not in detail:
-                detail = f"{detail} ({snapshot.last_error})"
-            return f"{snapshot.state.value.replace('_', ' ').title()} — {detail}"
-        selected = snapshot.selected_count
-        return (
-            f"{len(snapshot.subjects)} stage subject(s), {selected} selected, "
-            f"{snapshot.suppressed_candidates} outside-stage suppressed, "
-            f"{snapshot.inference_ms:.0f} ms inference, {snapshot.analysis_fps:.1f} fps"
-        )
 
     @staticmethod
     def format_relocalization_status(snapshot) -> str:
@@ -3562,7 +2690,7 @@ class CameraControlPage(QWidget):
         config = type(current).from_dict(current.to_dict())
         config.relocalization_enabled = self.relocalization_enabled.isChecked()
         config.__post_init__()
-        self._save_tracking_config(config)
+        self._save_camera_sync_config(config)
         self._update_calibration_activity()
         self.status.setText(
             "Live Audience calibration lock enabled. PTZ motion remains disabled."
@@ -3570,423 +2698,11 @@ class CameraControlPage(QWidget):
             else "Live Audience calibration lock disabled; automated motion is blocked."
         )
 
-    def update_tracking_config(self, _value=None) -> None:
-        current = self.context.config.integrations.camera_tracking
-        config = type(current).from_dict(current.to_dict())
-        config.enabled = self.tracking_enabled.isChecked()
-        config.analyze_audience = self.tracking_audience.isChecked()
-        config.analyze_ptz = self.tracking_ptz.isChecked()
-        config.analysis_fps = float(self.tracking_rate.currentData())
-        config.automation.improved_tracking_enabled = self.improved_tracking.isChecked()
-        config.__post_init__()
-        self._save_tracking_config(config)
-        # Use the same owner that hideEvent releases.  The former default
-        # "ui" owner survived after leaving this page and kept Vision/SIFT
-        # analysis running for the entire service.
-        self.context.video.set_tracking_activity(
-            config.enabled and self.isVisible(),
-            owner="camera_page",
-        )
-        self.status.setText(
-            "Person detection enabled in shadow mode. No camera commands will be sent."
-            if config.enabled
-            else "Person detection disabled."
-        )
-
-    def toggle_tracked_subject(self, source: VideoSourceKey, track_id: int) -> None:
-        selected = self.context.video.tracking.toggle_subject(source, track_id)
-        self.status.setText(
-            f"Subject S{track_id} {'selected' if selected else 'deselected'} on {source.value.title()}."
-        )
-        self.refresh_video_status()
-
-    def select_all_tracked_subjects(self, source: VideoSourceKey) -> None:
-        self.context.video.tracking.select_all_visible(source)
-        self.status.setText(f"Selected all visible {source.value.title()} subjects.")
-        self.refresh_video_status()
-
-    def clear_tracked_subjects(self) -> None:
-        self.context.video.tracking.clear_selection()
-        self.status.setText("Cleared all subject selections.")
-        self.refresh_video_status()
-
-    def begin_scene_region(self) -> None:
-        if self._region_draft_name:
-            self.status.setText("Finish or cancel the current region before starting another.")
-            return
-        self._sync_region_editor_frame()
-        if not self.region_editor_preview.has_image:
-            self.status.setText("Connect the Audience feed before drawing a scene region.")
-            return
-        options = ["Stage", "Front of Stage", "Altar", "Podium", "Audience", "Custom"]
-        selected, ok = QInputDialog.getItem(
-            self,
-            "New Scene Region",
-            "Region type:",
-            options,
-            0,
-            False,
-        )
-        if not ok:
-            return
-        default_name = str(selected)
-        name, ok = QInputDialog.getText(
-            self,
-            "Name Scene Region",
-            "Region name:",
-            text=default_name,
-        )
-        name = name.strip()
-        if not ok or not name:
-            return
-        kind_map = {
-            "Stage": "stage",
-            "Front of Stage": "front_stage",
-            "Altar": "altar",
-            "Podium": "podium",
-            "Audience": "audience",
-            "Custom": "custom",
-        }
-        color_map = {
-            "stage": "#25d0c8",
-            "front_stage": "#ffb020",
-            "altar": "#d467ff",
-            "podium": "#ef5da8",
-            "audience": "#5b8def",
-            "custom": "#7c5cff",
-        }
-        self._region_draft_name = name
-        self._region_draft_kind = kind_map[str(selected)]
-        self._region_draft_color = color_map[self._region_draft_kind]
-        self._region_draft_points = []
-        self._region_replacing_id = ""
-        self.region_editor_preview.set_region_draft((), drawing=True)
-        self.region_instructions.setText(
-            f"Drawing {name}: click boundary points clockwise or counter-clockwise on Audience Cam, "
-            "then choose Finish Region."
-        )
-        self.status.setText(f"Drawing scene region: {name}")
-        self._update_region_drawing_controls()
-
-    def add_scene_region_point(self, x: float, y: float) -> None:
-        if not self._region_draft_name:
-            return
-        self._region_draft_points.append((float(x), float(y)))
-        self.region_editor_preview.set_region_draft(
-            tuple(self._region_draft_points),
-            drawing=True,
-        )
-        self.region_instructions.setText(
-            f"{self._region_draft_name}: {len(self._region_draft_points)} point(s). "
-            "At least three are required."
-        )
-        self._update_region_drawing_controls()
-
-    def undo_scene_region_point(self) -> None:
-        if self._region_draft_points:
-            self._region_draft_points.pop()
-            self.region_editor_preview.set_region_draft(
-                tuple(self._region_draft_points),
-                drawing=True,
-            )
-        self._update_region_drawing_controls()
-
-    def finish_scene_region(self) -> None:
-        if not self._region_draft_name or len(self._region_draft_points) < 3:
-            self.status.setText("A scene region requires at least three boundary points.")
-            return
-        reference_points = list(self._region_draft_points)
-        if self._region_editor_coordinate_space == "live":
-            converted = [
-                self.context.video.relocalization.live_point_to_reference(x, y)
-                for x, y in reference_points
-            ]
-            if any(item is None for item in converted):
-                self.status.setText(
-                    "Live calibration lock was lost. The scene plane was not saved."
-                )
-                return
-            reference_points = [item for item in converted if item is not None]
-        current = self.context.config.integrations.camera_tracking
-        replaced = next(
-            (item for item in current.scene_regions if item.id == self._region_replacing_id),
-            None,
-        )
-        region_id = self._region_replacing_id or uuid4().hex
-        region = CameraSceneRegion(
-            id=region_id,
-            name=self._region_draft_name,
-            kind=self._region_draft_kind,
-            source="audience",
-            color=self._region_draft_color,
-            suggested=False,
-            coordinate_space="calibration_reference",
-            calibration_reference=(
-                active.created_at
-                if (active := load_active_calibration_review(self.context.paths.root)) is not None
-                else ""
-            ),
-            points=[SceneRegionPoint(x, y) for x, y in reference_points],
-        )
-        config = type(current).from_dict(current.to_dict())
-        if self._region_replacing_id:
-            config.scene_regions = [
-                region if item.id == self._region_replacing_id else item
-                for item in config.scene_regions
-            ]
-        else:
-            config.scene_regions.append(region)
-        self._save_tracking_config(config)
-        saved_id = region.id
-        self.cancel_scene_region(update_status=False)
-        self.reload_scene_regions(selected_id=saved_id)
-        self.status.setText(f"Saved Audience scene region: {region.name}")
-
-    def cancel_scene_region(self, _checked: bool = False, *, update_status: bool = True) -> None:
-        was_drawing = bool(self._region_draft_name)
-        self._region_draft_points = []
-        self._region_draft_name = ""
-        self._region_draft_kind = "custom"
-        self._region_draft_color = "#7c5cff"
-        self._region_replacing_id = ""
-        self.region_editor_preview.set_region_draft((), drawing=False)
-        self.region_instructions.setText(
-            "Connect the Audience feed, then choose Draw New Region and click at least three boundary points."
-        )
-        self._update_region_drawing_controls()
-        if update_status and was_drawing:
-            self.status.setText("Cancelled scene-region drawing.")
-
-    def reload_scene_regions(self, selected_id: str = "") -> None:
-        if not hasattr(self, "region_list"):
-            return
-        if not selected_id and self.region_list.currentItem() is not None:
-            selected_id = str(self.region_list.currentItem().data(Qt.ItemDataRole.UserRole) or "")
-        labels = {
-            "stage": "Stage",
-            "front_stage": "Front of Stage",
-            "altar": "Altar",
-            "podium": "Podium",
-            "audience": "Audience",
-            "custom": "Custom",
-        }
-        self._updating_region_list = True
-        self.region_list.clear()
-        regions = [
-            region
-            for region in self.context.config.integrations.camera_tracking.scene_regions
-            if region.source == "audience"
-        ]
-        if regions and not selected_id:
-            selected_id = regions[0].id
-        active = load_active_calibration_review(self.context.paths.root)
-        current_reference = active.created_at if active is not None else ""
-        for region in regions:
-            origin = " · Suggested" if region.suggested else ""
-            compatible = (
-                not region.calibration_reference
-                or not current_reference
-                or region.calibration_reference == current_reference
-            )
-            compatibility = "" if compatible else " · Needs Redraw"
-            row = QListWidgetItem(
-                f"{region.name} · {labels.get(region.kind, 'Custom')}"
-                f"{origin}{compatibility}"
-            )
-            origin_detail = (
-                "Suggested drawing"
-                if region.suggested
-                else "Manual drawing"
-            )
-            row.setToolTip(
-                f"{region.name}\n"
-                f"Type: {labels.get(region.kind, 'Custom')}\n"
-                f"Origin: {origin_detail}\n"
-                f"Coordinates: {region.coordinate_space.replace('_', ' ')}\n"
-                f"Calibration: {region.calibration_reference or 'legacy current reference'}"
-            )
-            row.setData(Qt.ItemDataRole.UserRole, region.id)
-            row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            row.setCheckState(
-                Qt.CheckState.Checked if region.enabled else Qt.CheckState.Unchecked
-            )
-            self.region_list.addItem(row)
-            if region.id == selected_id:
-                self.region_list.setCurrentItem(row)
-        self._updating_region_list = False
-        self.region_editor_preview.set_regions(
-            self._editor_regions_for_selection(selected_id),
-            selected_region_id=selected_id,
-        )
-        suggested_count = sum(1 for region in regions if region.suggested)
-        enabled_count = sum(1 for region in regions if region.enabled)
-        self.region_summary.setText(
-            f"{len(regions)} drawing(s) saved · {enabled_count} visible · "
-            f"{suggested_count} suggested for review"
-            if regions
-            else "No scene drawings saved. Open the review window to add suggestions."
-        )
-
-    def scene_region_selection_changed(self, current, _previous=None) -> None:
-        region_id = (
-            str(current.data(Qt.ItemDataRole.UserRole) or "")
-            if current is not None
-            else ""
-        )
-        self.region_editor_preview.set_regions(
-            self._editor_regions_for_selection(region_id),
-            selected_region_id=region_id,
-        )
-
-    def _editor_regions_for_selection(
-        self,
-        selected_region_id: str,
-    ) -> tuple[CameraSceneRegion, ...]:
-        regions = tuple(
-            region
-            for region in self.context.config.integrations.camera_tracking.scene_regions
-            if region.source == "audience"
-        )
-        if self.region_show_selected_only.isChecked() and selected_region_id:
-            regions = tuple(region for region in regions if region.id == selected_region_id)
-        if self._region_editor_coordinate_space == "live":
-            return self.context.video.relocalization.stabilized_regions(regions)
-        return regions
-
-    def scene_region_enabled_changed(self, item: QListWidgetItem) -> None:
-        if self._updating_region_list:
-            return
-        region_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
-        current = self.context.config.integrations.camera_tracking
-        config = type(current).from_dict(current.to_dict())
-        for region in config.scene_regions:
-            if region.id == region_id:
-                region.enabled = item.checkState() == Qt.CheckState.Checked
-                break
-        self._save_tracking_config(config)
-        self.reload_scene_regions(selected_id=region_id)
-
-    def rename_scene_region(self) -> None:
-        region_id = self.selected_scene_region_id()
-        if not region_id:
-            return
-        current = self.context.config.integrations.camera_tracking
-        existing = next((region for region in current.scene_regions if region.id == region_id), None)
-        if existing is None:
-            return
-        name, ok = QInputDialog.getText(
-            self,
-            "Rename Scene Region",
-            "Region name:",
-            text=existing.name,
-        )
-        name = name.strip()
-        if not ok or not name:
-            return
-        config = type(current).from_dict(current.to_dict())
-        for region in config.scene_regions:
-            if region.id == region_id:
-                region.name = name
-                break
-        self._save_tracking_config(config)
-        self.reload_scene_regions(selected_id=region_id)
-        self.status.setText(f"Renamed scene region to {name}.")
-
-    def redraw_scene_region(self) -> None:
-        if self._region_draft_name:
-            self.status.setText("Finish or cancel the current region before redrawing another.")
-            return
-        self._sync_region_editor_frame()
-        if not self.region_editor_preview.has_image:
-            self.status.setText("Connect the Audience feed before redrawing a scene region.")
-            return
-        region_id = self.selected_scene_region_id()
-        if not region_id:
-            return
-        current = self.context.config.integrations.camera_tracking
-        region = next((item for item in current.scene_regions if item.id == region_id), None)
-        if region is None:
-            return
-        self._region_draft_name = region.name
-        self._region_draft_kind = region.kind
-        self._region_draft_color = region.color
-        self._region_replacing_id = region.id
-        self._region_draft_points = []
-        self.region_editor_preview.set_region_draft((), drawing=True)
-        self.region_instructions.setText(
-            f"Redrawing {region.name}: click a new boundary with at least three points, then Finish Region."
-        )
-        self.status.setText(f"Redrawing scene region: {region.name}")
-        self._update_region_drawing_controls()
-
-    def delete_scene_region(self) -> None:
-        region_ids = {
-            str(item.data(Qt.ItemDataRole.UserRole) or "")
-            for item in self.region_list.selectedItems()
-        }
-        if not region_ids:
-            region_id = self.selected_scene_region_id()
-            region_ids = {region_id} if region_id else set()
-        if not region_ids:
-            return
-        current = self.context.config.integrations.camera_tracking
-        config = type(current).from_dict(current.to_dict())
-        removed = [region for region in config.scene_regions if region.id in region_ids]
-        config.scene_regions = [
-            region for region in config.scene_regions if region.id not in region_ids
-        ]
-        self._save_tracking_config(config)
-        self.reload_scene_regions()
-        if removed:
-            self.status.setText(
-                f"Deleted {len(removed)} scene drawing(s). A configuration backup was created."
-            )
-
-    def add_suggested_scene_regions(self) -> None:
-        current = self.context.config.integrations.camera_tracking
-        config = type(current).from_dict(current.to_dict())
-        existing = {region.id for region in config.scene_regions}
-        additions = [
-            region
-            for region in suggested_church_scene_regions()
-            if region.id not in existing
-        ]
-        if not additions:
-            self.status.setText("All suggested scene drawings are already present.")
-            return
-        calibration_reference = (
-            active.created_at
-            if (active := load_active_calibration_review(self.context.paths.root)) is not None
-            else ""
-        )
-        for region in additions:
-            region.coordinate_space = "calibration_reference"
-            region.calibration_reference = calibration_reference
-        config.scene_regions.extend(additions)
-        self._save_tracking_config(config)
-        self.reload_scene_regions(selected_id=additions[0].id)
-        self.status.setText(
-            f"Added {len(additions)} suggested scene drawing(s) for review."
-        )
-
-    def selected_scene_region_id(self) -> str:
-        item = self.region_list.currentItem()
-        if item is None:
-            self.status.setText("Select a scene region first.")
-            return ""
-        return str(item.data(Qt.ItemDataRole.UserRole) or "")
-
-    def _save_tracking_config(self, config) -> None:
+    def _save_camera_sync_config(self, config) -> None:
         self.context.config.integrations.camera_tracking = config
         self.context.config_repository.save_app_config(self.context.config)
-        self.context.video.reconfigure_tracking(config)
-        self.context.ptz_automation.reconfigure(config)
-
-    def _update_region_drawing_controls(self) -> None:
-        drawing = bool(self._region_draft_name)
-        self.region_undo_button.setEnabled(drawing and bool(self._region_draft_points))
-        self.region_finish_button.setEnabled(drawing and len(self._region_draft_points) >= 3)
-        self.region_cancel_button.setEnabled(drawing)
+        self.context.video.reconfigure_camera_sync(config)
+        self.context.click_to_frame.reconfigure(config)
 
     def source_type_changed(self, source: VideoSourceKey) -> None:
         source_type = str(self.source_type_boxes[source].currentData())
@@ -4133,38 +2849,6 @@ class CameraControlPage(QWidget):
             QUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
         )
 
-    def toggle_recording(self) -> None:
-        try:
-            if self.context.video.recorder.recording:
-                directory = self.context.video.stop_recording()
-                self.status.setText(f"Diagnostic recording saved to {directory}" if directory else "Recording stopped.")
-            else:
-                directory = self.context.video.start_recording()
-                self.status.setText(f"Recording Audience and PTZ diagnostics to {directory}")
-        except Exception as exc:
-            self.status.setText(f"Recording failed: {exc}")
-
-    def choose_replay(self) -> None:
-        start = self.context.video.recorder.last_directory or self.context.video.recordings_root
-        path, _filter = QFileDialog.getOpenFileName(
-            self,
-            "Replay Diagnostic Video",
-            str(start),
-            "Video files (*.mp4 *.mov *.mkv);;All files (*)",
-        )
-        if not path:
-            return
-        try:
-            self.context.video.start_replay(Path(path))
-            self.status.setText(f"Replaying {Path(path).name}")
-        except Exception as exc:
-            self.status.setText(f"Replay failed: {exc}")
-
-    def reveal_recordings(self) -> None:
-        root = self.context.video.recordings_root
-        root.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(root)))
-
     def system_group(self) -> QGroupBox:
         group = QGroupBox("System")
         layout = QGridLayout(group)
@@ -4292,7 +2976,6 @@ class CameraControlPage(QWidget):
         return int(item.data(Qt.ItemDataRole.UserRole))
 
     def send_command(self, command: str, endpoint: str = "aw_ptz") -> None:
-        self.context.ptz_automation.manual_override(f"Panasonic command {command}")
         self._run_panasonic_action(
             lambda: self.context.panasonic.send_command(command, endpoint),
             f"Sending {command}…",
@@ -4314,9 +2997,6 @@ class CameraControlPage(QWidget):
     def recall_selected_preset(self) -> None:
         number = self.selected_preset()
         if number is not None:
-            self.context.ptz_automation.manual_override(
-                f"Preset {number:02d} recall"
-            )
             self._run_panasonic_action(
                 lambda: self.context.panasonic.recall_preset(number),
                 f"Recalling Preset {number:02d}…",
@@ -4330,9 +3010,6 @@ class CameraControlPage(QWidget):
         if number == 0:
             self.status.setText("Preset 00 is Home and cannot be overwritten.")
             return
-        self.context.ptz_automation.manual_override(
-            f"Preset {number:02d} save"
-        )
         self._run_panasonic_action(
             lambda: self.context.panasonic.save_preset(number),
             f"Saving Preset {number:02d}…",

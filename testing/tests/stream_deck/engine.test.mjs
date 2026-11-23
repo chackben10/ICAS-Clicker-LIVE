@@ -10,7 +10,7 @@ function fixture() {
         dials: ['service_logo', 'testimony_logo', 'macro', 'focus', 'playlist', 'status'],
         selections: { service_logo: 'logo-1', testimony_logo: 'logo-2', macro: 'Worship', playlist: 'Pads' },
     };
-    const state = { config, inputMonitoring: true, autoShow: false, clicker: true, focus: { enabled: true, debounceSeconds: 10 }, tracking: { enabled: false, requested: false } };
+    const state = { config, inputMonitoring: true, autoShow: false, clicker: true, focus: { enabled: true, debounceSeconds: 10 } };
     const responses = {
         '/api/stream-deck/state': state,
         '/service_logos': { items: [{ uuid: 'logo-1', name: 'Sunday' }, { uuid: 'logo-2', name: 'Testimony' }] },
@@ -19,7 +19,6 @@ function fixture() {
         '/audio/active': 'item: C (Major).wav', '/auto-show': { enabled: false },
         '/clicker-presentation-activation': { enabled: true },
         '/presentation-focus-time': { enabled: true, debounceSeconds: 10 },
-        '/api/camera/subject-tracking': state.tracking,
     };
     const request = async (route, payload) => {
         calls.push([route, payload]);
@@ -114,7 +113,7 @@ test('removed choices block cue execution', async () => {
 
 for (const [command, route, enabled] of [
     ['auto_show', '/auto-show', true], ['clicker', '/clicker-presentation-activation', false],
-    ['focus', '/presentation-focus-time', false], ['tracking', '/api/camera/subject-tracking', true],
+    ['focus', '/presentation-focus-time', false],
 ]) {
     test('fresh desired state used for ' + command, async () => {
         const { deck, config, calls } = fixture();
@@ -124,19 +123,6 @@ for (const [command, route, enabled] of [
         assert.ok(calls.some(([path, body]) => path === route && body?.enabled === enabled));
     });
 }
-
-test('tracking can cancel a pending start and displays observed status', async () => {
-    const { deck, config, state, calls } = fixture();
-    config.slots[0] = { command: 'tracking', label: 'PTZ Auto-track' };
-    state.tracking.requested = true;
-    await deck.refresh();
-    assert.equal(deck.cells()[0].subtitle, 'Starting');
-    await deck.press(0);
-    assert.ok(calls.some(([route, body]) => route === '/api/camera/subject-tracking' && body?.enabled === false));
-    state.tracking.enabled = true;
-    await deck.refresh();
-    assert.equal(deck.cells()[0].subtitle, 'ON');
-});
 
 test('dials browse without running cues, push saves, and touch opens picker', async () => {
     const { deck, calls, state } = fixture();
@@ -207,7 +193,7 @@ test('custom endpoints go through existing routes and input matching', async () 
 });
 
 test('key images escape operator labels and expose state in words', () => {
-    const image = keyImage({ label: 'Camera <script>', subtitle: 'OFF', icon: 'tracking', color: 'bad', command: 'tracking' });
+    const image = keyImage({ label: 'Camera <script>', subtitle: 'OFF', icon: 'toggle', color: 'bad', command: 'auto_show' });
     const svg = Buffer.from(image.split(',')[1], 'base64').toString();
     assert.ok(svg.includes('&lt;script&gt;'));
     assert.ok(svg.includes('OFF'));
@@ -454,7 +440,7 @@ test('status tiles update with live state, retain unknowns and issue no cues', a
     cells = deck.cells();
     assert.equal(cells[1].subtitle,'Unknown');
     assert.equal(cells[1].health,'neutral');
-    assert.equal(cells[4].subtitle,'Unknown');
+    assert.equal(cells[3].subtitle,'Unknown');
     assert.equal(cells[34].command,'refresh_menu');
     assert.deepEqual(calls.filter(([,payload])=>payload!==undefined), []);
 });
@@ -538,4 +524,16 @@ test('older Hub without input monitoring supports keys, dial push, rotation and 
     await handleDeckInput(deck,legacyRequest,{controller:'Encoder',slot:0},'touchTap');
     assert.equal(deck.page,'service_picker');
     assert.ok(!calls.some(([route])=>route.startsWith('/api/stream-deck/input')));
+});
+
+
+test('the removed PTZ Auto-Track key is not offered anywhere', async () => {
+    const { deck, calls } = fixture();
+    await deck.refresh();
+    await deck.open('settings');
+    assert.ok(!deck.cells().some(cell => cell.command === 'tracking'));
+    await deck.open('status');
+    assert.ok(!deck.cells().some(cell => /PTZ/.test(cell.label || '')));
+    assert.ok(!deck.statusLines().some(line => /PTZ/.test(line || '')));
+    assert.equal(calls.filter(([route]) => route.startsWith('/api/camera')).length, 0);
 });

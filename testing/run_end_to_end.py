@@ -45,7 +45,6 @@ from testing.harness.live_system import (  # noqa: E402
     restore_external_state,
     sanitized_checks,
 )
-from production_hub.app.dev_launcher import DEV_APP_NAME  # noqa: E402
 from testing.harness.paths import OUTPUT_ROOT, VIDEO_TO_NDI_ROOT  # noqa: E402
 from testing.harness.performance import run_deterministic_benchmarks  # noqa: E402
 from testing.harness.reporting import PhaseResult, RunReport, redact  # noqa: E402
@@ -274,16 +273,13 @@ def run_soak_phase(report: RunReport, config, minutes: float) -> bool:
     latencies: list[float] = []
     cpu_samples: list[float] = []
     rss_samples: list[float] = []
-    frame_ages: list[float] = []
-    inference_samples: list[float] = []
-    analysis_fps_samples: list[float] = []
     midi_latencies: list[float] = []
     paths = [
         "/health",
         "/active-presentation",
         "/slide-index",
         "/score",
-        "/api/camera/tracking",
+        "/api/camera/calibration",
         "/admin/automations",
         *[f"/remote/{page.path}" for page in config.remote_pages],
     ]
@@ -305,31 +301,15 @@ def run_soak_phase(report: RunReport, config, minutes: float) -> bool:
     next_midi_at = time.monotonic()
     print(f"Starting {minutes:g}-minute live soak", flush=True)
     try:
-        _http_json(
-            f"{base_url.rstrip('/')}/api/camera/automation/configure",
-            token,
-            method="POST",
-            payload={"mode": "subject"},
-        )
         while time.monotonic() < deadline:
             for path in paths:
                 path_latencies.setdefault(path, [])
                 tick = time.perf_counter()
                 try:
-                    payload = _http_json(f"{base_url.rstrip('/')}{path}", token)
+                    _http_json(f"{base_url.rstrip('/')}{path}", token)
                     elapsed_ms = (time.perf_counter() - tick) * 1000
                     latencies.append(elapsed_ms)
                     path_latencies[path].append(elapsed_ms)
-                    if path == "/api/camera/tracking" and isinstance(payload, dict):
-                        for snapshot in payload.values():
-                            if not isinstance(snapshot, dict):
-                                continue
-                            if snapshot.get("analysisAgeSeconds") is not None:
-                                frame_ages.append(float(snapshot["analysisAgeSeconds"]) * 1000)
-                            if snapshot.get("inferenceMs") is not None:
-                                inference_samples.append(float(snapshot["inferenceMs"]))
-                            if snapshot.get("analysisFps") is not None:
-                                analysis_fps_samples.append(float(snapshot["analysisFps"]))
                 except Exception as exc:
                     errors.append(f"{path}: {exc}")
                 samples += 1
@@ -405,12 +385,6 @@ def run_soak_phase(report: RunReport, config, minutes: float) -> bool:
             time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
     finally:
         try:
-            _http_json(
-                f"{base_url.rstrip('/')}/api/camera/automation/disarm",
-                token,
-                method="POST",
-                payload={},
-            )
             _http_json(f"{base_url.rstrip('/')}/audio/clear", token, method="POST", payload={})
         except Exception as exc:
             errors.append(f"soak neutralization: {exc}")
@@ -432,9 +406,6 @@ def run_soak_phase(report: RunReport, config, minutes: float) -> bool:
         "cpu_peak_percent": max(cpu_samples) if cpu_samples else None,
         "peak_memory_mb": max(rss_samples) if rss_samples else None,
         "memory_slope_mb_per_minute": memory_slope,
-        "frame_age_p95_ms": sorted(frame_ages)[max(0, round(len(frame_ages) * 0.95) - 1)] if frame_ages else None,
-        "tracking_inference_p95_ms": sorted(inference_samples)[max(0, round(len(inference_samples) * 0.95) - 1)] if inference_samples else None,
-        "tracking_fps_median": statistics.median(analysis_fps_samples) if analysis_fps_samples else None,
         "midi_end_to_effect_p95_ms": sorted(midi_latencies)[max(0, round(len(midi_latencies) * 0.95) - 1)] if midi_latencies else None,
         "error_count": len(errors),
     }
@@ -480,20 +451,19 @@ def run_full(report: RunReport, *, soak_minutes: float | None = None, assume_yes
         report.write()
 
         lifecycle.quit_gracefully("Production Hub", 30)
-        lifecycle.quit_gracefully(DEV_APP_NAME, 30)
         lifecycle.quit_gracefully("ProPresenter", 45)
         lifecycle.open_application("ProPresenter")
         propresenter_ready = lifecycle.wait_http(f"{config.integrations.propresenter.base_url}/presentation/slide_index", 90)
         report.add(PhaseResult("propresenter-fresh-start", True, duration_seconds=propresenter_ready))
 
         launch_started = time.perf_counter()
-        bundle = lifecycle.open_source_development_hub()
+        bundle = lifecycle.open_test_build()
         report.add(
             PhaseResult(
-                "production-hub-stable-development-launch",
+                "production-hub-test-build-launch",
                 True,
                 duration_seconds=time.perf_counter() - launch_started,
-                details={"bundle": str(bundle), "loads_live_source": True},
+                details={"bundle": str(bundle)},
             )
         )
         test_hub_running = True
@@ -517,13 +487,13 @@ def run_full(report: RunReport, *, soak_minutes: float | None = None, assume_yes
     except Exception as exc:
         report.add(PhaseResult("live-lifecycle", False, 1, details={"error": str(exc), "traceback": traceback.format_exc()}))
     finally:
-        if test_hub_running and ApplicationLifecycle.is_running(DEV_APP_NAME):
+        if test_hub_running and ApplicationLifecycle.is_running("Production Hub"):
             try:
                 restoration_errors.extend(asyncio.run(restore_external_state(config, external_state)))
             except Exception as exc:
                 restoration_errors.append(f"external restoration: {exc}")
             try:
-                lifecycle.quit_gracefully(DEV_APP_NAME, 30)
+                lifecycle.quit_gracefully("Production Hub", 30)
             except Exception as exc:
                 restoration_errors.append(f"quit test Production Hub: {exc}")
         try:
@@ -534,13 +504,7 @@ def run_full(report: RunReport, *, soak_minutes: float | None = None, assume_yes
         if recovery.restored and not restoration_errors:
             recovery.discard()
             report.recovery["discarded"] = True
-        if lifecycle.initially_running[DEV_APP_NAME]:
-            try:
-                lifecycle.open_source_development_hub()
-                lifecycle.wait_http(f"{config.api.base_url}/health", 90)
-            except Exception as exc:
-                restoration_errors.append(f"reopen source Production Hub: {exc}")
-        elif lifecycle.initially_running["Production Hub"]:
+        if lifecycle.initially_running["Production Hub"]:
             try:
                 lifecycle.open_application("/Applications/Production Hub.app")
                 lifecycle.wait_http(f"{config.api.base_url}/health", 90)

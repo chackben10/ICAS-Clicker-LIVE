@@ -34,10 +34,19 @@ COMMANDS = {
     "auto_show": "Auto-Show",
     "clicker": "Clicker Can Present",
     "focus": "Focus Time",
-    "tracking": "PTZ Auto-Track",
     "settings": "Settings",
     "status": "Status",
 }
+# Keys whose feature was removed load as blank keys instead of failing the
+# whole layout: "tracking" was the PTZ Auto-Track toggle (removed 2026-11).
+RETIRED_COMMANDS = {"tracking"}
+RETIRED_ICONS = {"tracking"}
+
+
+def _blank_slot() -> dict:
+    return {"command": "blank", "label": "", "color": "#151a21", "icon": "cue", "inputs": {}}
+
+
 DEFAULT_DIALS = ["service_logo", "testimony_logo", "macro", "focus", "blank", "blank"]
 DIALS = {
     "blank": "Unused",
@@ -48,7 +57,7 @@ DIALS = {
     "playlist": "Pad Playlist",
     "status": "Status",
 }
-ICONS = ["cue", "broadcast", "broadcast_stop", "camera", "slides", "logo", "testimonies", "macro", "folder", "audio", "audio_clear", "toggle", "clear", "tracking", "status", "setup", "focus", "clicker", "home", "back", "previous", "next", "refresh", "history"]
+ICONS = ["cue", "broadcast", "broadcast_stop", "camera", "slides", "logo", "testimonies", "macro", "folder", "audio", "audio_clear", "toggle", "clear", "status", "setup", "focus", "clicker", "home", "back", "previous", "next", "refresh", "history"]
 DEFAULT_STYLES = {
     "cue": {"accent":"#79c4ff", "background":"#222c39"},
     "service_logo": {"accent":"#79c4ff", "background":"#223346"},
@@ -64,12 +73,12 @@ DEFAULT_STYLES = {
 
 
 def default_slots() -> list[dict]:
-    slots = [{"command": "blank", "label": "", "color": "#151a21", "icon": "cue", "inputs": {}} for _ in range(36)]
+    slots = [_blank_slot() for _ in range(36)]
     assignments = {
         0: "stream_beginning", 1: "camera", 2: "show_slides", 3: "service_logo",
         4: "testimonies", 5: "ending_stream", 7: "nsc_setup", 8: "status",
         10: "camera_clear", 11: "clear_slide", 12: "logo_clear",
-        18: "auto_show", 19: "clicker", 20: "focus", 21: "tracking",
+        18: "auto_show", 19: "clicker", 20: "focus",
         22: "pads", 23: "macro", 31: "clear_pads",
     }
     for index, command in assignments.items():
@@ -77,12 +86,10 @@ def default_slots() -> list[dict]:
         color = "#174a70"
         if command.endswith("picker") or command in {"pads", "settings"}:
             icon, color = "folder", "#59418a"
-        if command in {"auto_show", "clicker", "focus", "tracking"}:
+        if command in {"auto_show", "clicker", "focus"}:
             icon, color = "toggle", "#245446"
         if "clear" in command:
             icon, color = "clear", "#8a2635"
-        if command == "tracking":
-            icon = "tracking"
         icon = {
             "camera": "camera", "show_slides": "slides", "service_logo": "logo",
             "testimonies": "testimonies", "macro": "macro", "status": "status",
@@ -127,6 +134,10 @@ class StreamDeckConfig(JsonModel):
         for slot in self.slots:
             if not isinstance(slot, dict):
                 raise ValidationError("Each key must be an object")
+            if slot.get("command") in RETIRED_COMMANDS:
+                slot = _blank_slot()
+            elif slot.get("icon") in RETIRED_ICONS:
+                slot = {**slot, "icon": "cue"}
             command = slot.get("command", "blank")
             if command not in COMMANDS and not (isinstance(command, str) and command.startswith("endpoint:")):
                 raise ValidationError("Unknown Stream Deck command")
@@ -211,7 +222,7 @@ class StreamDeckService:
 
     def set_test_mode(self, enabled: bool) -> None:
         if not self.development_mode:
-            raise ValidationError("Input-test mode is available in Production Hub Dev")
+            raise ValidationError("Input-test mode is available only when Production Hub runs from source")
         if type(enabled) is not bool:
             raise ValidationError("Test mode must be a boolean")
         with self._lock:

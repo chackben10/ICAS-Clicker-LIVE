@@ -140,8 +140,6 @@
 - Repeat with PTZ analysis and with both feeds enabled.
 - Confirm inference latency and analysis FPS remain visible and no inference backlog grows.
 - Confirm no Panasonic command appears in logs or camera activity while detection is enabled.
-- Run `python3 main.py`, grant Camera access to `Production Hub Dev` once, and confirm subsequent source runs retain access.
-- Run `python3 scripts/verify_phase2_tracking.py --frames 60` and confirm tracking is running with zero receiver drops.
 - Complete a service-length soak with ProPresenter and compare CPU, memory, NDI drops, and presentation responsiveness to the Phase 1 baseline.
 
 ## Phase 3 Automatic View-Alignment Prototype
@@ -156,12 +154,12 @@
 - With the room clear and the PTZ on a safe center-stage view, run `python3 scripts/calibrate_camera_sweep.py --confirm-movement --pose-samples 6`.
 - Confirm all commanded positions remain on the stage, every reached pose records exact pan/tilt/zoom values, and the camera returns within the documented motor tolerance even if a pose calibration fails.
 - Build `full_sync.json` with `scripts/build_camera_sync_map.py`; confirm every accepted pose has a robust same-camera PTZ link, composed Audience→PTZ and PTZ→Audience matrices, and reviewable link diagnostics.
-- Open **Tracking Marker Review** with both cameras offline; confirm saved Audience and PTZ images, unique marker labels, all calibrated poses, and motor coordinates remain reviewable.
+- Open **Camera Sync Marker Review** with both cameras offline; confirm saved Audience and PTZ images, unique marker labels, all calibrated poses, and motor coordinates remain reviewable.
 - Select the same marker from the Audience image, PTZ image, and marker list; confirm it is highlighted in orange in both views.
 - Confirm **Calibrate PTZ Camera to Audience Camera** appears in Camera Control and the application Tools menu.
 - With missing, dark, or featureless frames, trigger calibration and confirm the light gate blocks all movement before the confirmation dialog.
 - Under adequate light, confirm the action requires an explicit movement confirmation, streams progress without freezing the UI, and reloads the new map only after a successful restored sweep.
-- Exclude one marker in **Tracking Marker Review** and confirm it disappears from every PTZ pose, appears under **Restore Excluded**, and changes the map to Pending Review.
+- Exclude one marker in **Camera Sync Marker Review** and confirm it disappears from every PTZ pose, appears under **Restore Excluded**, and changes the map to Pending Review.
 - Confirm live relocalization stops using an edited pending map until **Approve and Activate** is selected.
 - Restore the marker, re-approve, and confirm the review decision survives an application restart without changing `full_sync.json`.
 - Approve a newer map and use **Roll Back Active** to restore the preceding approved map.
@@ -174,8 +172,8 @@
 - In **Calibrated Scene Plane Review**, choose **Generate Structural Planes from Calibration** and confirm the PTZ does not move while every saved sweep pose is analyzed in a child process.
 - Confirm the generated rows are unlabeled `Structural Plane` candidates and show confirming view count, feature support, and confidence; compare them with `structural-planes/planes-overlay.jpg`.
 - Select several inconsistent candidates and confirm **Delete Selected** removes them together; rename or redraw a retained plane and confirm it persists after restart.
-- Leave Camera Control and close both calibration popups. Confirm tracking and calibration APIs report `idle`, analyzed-frame counts stop increasing, camera preview conversion is suspended, and no background inference CPU remains.
-- Reopen the plane popup and confirm Audience relocalization wakes and locks; close it and confirm it returns to `idle`. Enable person detection while Camera Control is visible and confirm only the selected analysis sources wake.
+- Leave Camera Control and close both calibration popups. Confirm the calibration API reports `idle`, analyzed-frame counts stop increasing, camera preview conversion is suspended, and no background inference CPU remains.
+- Reopen the plane popup and confirm Audience relocalization wakes and locks; close it and confirm it returns to `idle`.
 
 ## VISCA
 

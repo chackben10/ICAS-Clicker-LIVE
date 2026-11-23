@@ -47,16 +47,11 @@ export class HubDeck {
         this.refreshing = true;
         const wasConnected = this.connected;
         try {
-            const previousTracking = this.state?.tracking;
             this.state = await this.request('/api/stream-deck/state');
             this.connected = true;
             this.testMode = !!this.state.testMode;
             if (!this.config || (this.page === 'home' && !this.busy)) this.config = this.state.config;
             if (!wasConnected) await this.loadLists();
-            if (previousTracking?.requested && !previousTracking.enabled && !this.state.tracking.requested && !this.state.tracking.enabled) {
-                this.lastResult = this.state.tracking.message || 'PTZ tracking is OFF';
-                this.statusIndex = 4;
-            }
             if (['pads', 'tracks'].includes(this.page)) {
                 try {
                     const active = await this.request('/audio/active');
@@ -124,7 +119,7 @@ export class HubDeck {
             items = [
                 item('Refresh Lists', 'refresh'), item('Test Hub', 'test'),
                 item('Auto-show', 'auto_show'), item('Clicker Can Present', 'clicker'),
-                item('Focus Time', 'focus'), item('PTZ Auto-track', 'tracking'),
+                item('Focus Time', 'focus'),
             ];
         } else if (page === 'status') {
             items = this.statusTiles();
@@ -151,20 +146,17 @@ export class HubDeck {
             tile('ProPresenter', statuses.get('ProPresenter') || 'Unknown', 'slides', health(statuses.get('ProPresenter'))),
             tile('OBS', statuses.get('OBS') || 'Unknown', 'camera', health(statuses.get('OBS'))),
             tile('Current Scene', this.connected ? this.state?.obsScene || 'Unknown' : 'Unknown', 'camera', 'neutral'),
-            tile('PTZ Tracking', !this.connected ? 'Unknown' : this.state?.tracking?.enabled ? 'ON' : this.state?.tracking?.requested ? 'Starting' : this.state?.tracking?.state === 'blocked' ? 'Blocked' : 'OFF', 'tracking', !this.connected ? 'neutral' : this.state?.tracking?.enabled ? 'good' : this.state?.tracking?.state === 'blocked' ? 'bad' : 'neutral'),
             tile('Last Action', this.lastResult, 'history', this.lastError ? 'bad' : 'neutral'),
         ];
     }
 
     statusLines() {
         const statuses = new Map((this.state?.integrations || []).map(value => [value.name, value.status]));
-        const tracking = this.state?.tracking;
         return [
             `Hub ${this.connected ? 'Connected' : 'Offline'}`,
             `ProPresenter ${statuses.get('ProPresenter') || 'Unknown'}`,
             `OBS ${statuses.get('OBS') || 'Unknown'}`,
             `Scene ${this.state?.obsScene || 'Unknown'}`,
-            `PTZ ${tracking?.enabled ? 'ON' : tracking?.requested ? 'Starting' : 'OFF'} ${tracking?.message || ''}`,
             this.lastResult,
         ];
     }
@@ -217,11 +209,6 @@ export class HubDeck {
             }
             const toggle = { auto_show: this.state?.autoShow, clicker: this.state?.clicker, focus: this.state?.focus?.enabled };
             if (Object.hasOwn(toggle, cell.command)) subtitle = toggle[cell.command] === undefined ? 'Unknown' : toggle[cell.command] ? 'ON' : 'OFF';
-            if (cell.command === 'tracking') {
-                const tracking = this.state?.tracking;
-                subtitle = !tracking ? 'Unknown' : tracking.enabled ? 'ON' : tracking.requested ? 'Starting' : 'OFF';
-                if (!tracking?.enabled && !tracking?.requested && tracking?.state === 'blocked') subtitle = 'Blocked';
-            }
             const chosen = cell.command === 'select' && selections[cell.selection] === cell.value;
             if (cell.command === 'select') subtitle = chosen ? 'Selected' : 'Tap to choose';
             if (this.busy && !['blank', 'info'].includes(cell.command)) subtitle = 'Working';
@@ -313,16 +300,13 @@ export class HubDeck {
             const route = { auto_show: '/auto-show', clicker: '/clicker-presentation-activation', focus: '/presentation-focus-time' }[command];
             const current = await this.request(route);
             result = await this.request(route, { enabled: !current.enabled });
-        } else if (command === 'tracking') {
-            const current = await this.request('/api/camera/subject-tracking');
-            result = await this.request('/api/camera/subject-tracking', { enabled: !(current.enabled || current.requested) });
         } else if (command.startsWith('endpoint:')) {
             return this.executeEndpoint(command.slice(9), cell.inputs || {});
         } else {
             throw new Error('Unknown action');
         }
         if (result?.ok === false) throw new Error('Cue incomplete. Check outputs.');
-        this.lastResult = command === 'tracking' && result?.requested && !result?.enabled ? 'PTZ tracking starting' : `${cell.label} · Sent`;
+        this.lastResult = `${cell.label} · Sent`;
     }
 
     async executeEndpoint(key, inputs) {
@@ -357,7 +341,7 @@ export class HubDeck {
             this.lastResult = failureMessage(error.message);
             this.lastError = true;
         } finally {
-            this.statusIndex = 5;
+            this.statusIndex = this.statusLines().length - 1;
             this.busy = false;
             await this.refresh();
             this.changed();
@@ -466,7 +450,7 @@ export function keyImage(cell) {
     const combined = ['camera_clear', 'logo_clear'].includes(command);
     const clearing = ['clear_slide', 'clear_pads'].includes(command);
     const selected = ['service_logo', 'testimonies', 'macro', 'logo_clear', 'open_playlist'].includes(command) || (command === 'info' && !!cell.subtitle);
-    const toggle = ['auto_show', 'clicker', 'focus', 'tracking'].includes(command);
+    const toggle = ['auto_show', 'clicker', 'focus'].includes(command);
     const gold = ['stream_beginning', 'ending_stream', 'nsc_setup'].includes(command);
     const purple = ['service_logo', 'testimonies', 'logo_clear', 'macro', 'pads', 'open_playlist', 'play_track'].includes(command);
     const neutral = command === 'status' || cell.statusTile;
@@ -552,7 +536,6 @@ const NEW_ICONS = {
     folder:'<path d="M8 24H40L49 35H92V84H8Z" fill="currentColor" stroke="none"/>',
     clear:'<path d="M24 24L76 76M76 24L24 76" stroke-width="10"/>',
     toggle:'<rect x="8" y="28" width="84" height="44" rx="22"/><circle cx="68" cy="50" r="13" fill="currentColor" stroke="none"/>',
-    tracking:'<path d="M12 31V12H31M69 12H88V31M88 69V88H69M31 88H12V69"/><circle cx="50" cy="37" r="11"/><path d="M29 72Q30 51 50 53Q70 51 71 72"/>',
     audio:'<path d="M36 17V75M36 25L79 15V64"/><ellipse cx="23" cy="77" rx="14" ry="10" fill="currentColor" stroke="none"/><ellipse cx="66" cy="66" rx="14" ry="10" fill="currentColor" stroke="none"/>',
     audio_clear:'<path d="M12 39H28L49 20V80L28 61H12Z"/><path d="M65 35L90 65M90 35L65 65" stroke-width="7"/>',
     logo:'<path d="M24 48L50 28 76 48V88H24ZM50 28V7M40 16H60M42 88V65H58V88M15 51L50 24 85 51"/>',

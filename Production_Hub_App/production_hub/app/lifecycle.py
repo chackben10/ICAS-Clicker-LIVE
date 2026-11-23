@@ -165,17 +165,10 @@ async def start_visca_listener(context: ApplicationContext) -> ViscaUdpListener 
     if not context.config.integrations.visca.enabled:
         return None
 
-    tracking_toggle = context.subject_tracking_control
-
     async def handle(command: PanasonicCommand) -> None:
-        if await tracking_toggle.consume(command):
-            return
-        await tracking_toggle.cancel_pending("Manual VISCA camera control")
-        await context.ptz_automation.manual_override_async("VISCA bridge command")
         await context.panasonic.send_command(command.command, command.endpoint)
 
     listener = ViscaUdpListener(context.config.integrations.visca, handle)
-    listener.add_shutdown_callback(tracking_toggle.shutdown)
     try:
         await listener.start()
         target = f"{context.config.integrations.visca.listen_ip}:{context.config.integrations.visca.udp_port}"

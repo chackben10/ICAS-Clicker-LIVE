@@ -35,16 +35,14 @@ python3 testing/run_end_to_end.py --mode soak
   benchmarks. It costs about five minutes, most of it browser, so run it before a
   release and whenever a change touches a hosted page, a `data-testid`, or the
   Swift NDI app.
-- `full` includes `quick`, then performs live preflight, restarts ProPresenter
-  and launches the current Production Hub source through the stable `Production
-  Hub Dev.app` identity, exercises configured integrations, and restores
-  captured state. It moves the PTZ camera. Grant Accessibility, Input
-  Monitoring, Camera, and local-network access to that development identity
-  once; source edits do not rebuild it or invalidate those grants.
+- `full` includes `quick`, then performs live preflight, restarts ProPresenter,
+  builds this checkout as a local release bundle (`dist/Production Hub.app`,
+  never installed) and opens it, exercises configured integrations, and restores
+  captured state. It moves the PTZ camera.
 - `soak` includes `full` and then samples the live system for 60 minutes by
   default. It repeatedly polls every hosted page and representative API,
   samples CPU/memory/video health, sends MIDI and deterministic NDI scenarios,
-  exercises reconnect paths, and leaves tracking disarmed and audio clear.
+  exercises reconnect paths, and leaves audio clear.
   Override the duration only for diagnosis with `--soak-minutes`.
 
 Do not start `full` or `soak` while ProPresenter or the production system is in
@@ -85,26 +83,10 @@ restoration. A successful restore removes the recovery directory; a failed
 restore leaves it in place and reports its path without copying secrets into
 the normal artifacts.
 
-The live camera suite may move, zoom, focus, recall Home, and arm/disarm
-tracking. Power, standby, preset save, and preset rename are simulated only.
+The live camera suite may move, zoom, focus, recall Home, and run calibrated
+click-to-frame moves. Power, standby, preset save, and preset rename are simulated only.
 Preflight captures a current Audience NDI frame and verifies usable light,
 visible detail, and a lock against the approved calibration reference before
 any application is stopped or production state is captured. A dark or changed
 room fails safely before mutation rather than skipping camera coverage.
 
-## Stage-specific tracking acceptance
-
-The [ICAS stage suite](fixtures/tracking/stage/README.md) adds checksummed video
-excerpts and independent one-, two-, and three-subject labels, normal/accelerated
-video replays, and closed-loop pursuit scenarios with separate video/motor delay,
-dropouts and oversized detections. Its installed-release backend exercises only
-solo tracking and never launches the app or controls hardware.
-
-Run `testing/run_stage_tracking.py --backend installed --counts 1 --lane all
---report testing/benchmarks/outputs/stage-corpus/installed.json` in the configured
-test environment for production's solo acceptance report. Use `--backend source`
-with `--counts 1,2,3` for the worktree's Dev implementation. See the linked guide
-for media setup, dependencies and model limitations. Behavioral failures exit 1;
-missing prerequisites exit 2. These gates are separate from `fast`, whose green
-result validates harness mechanics but does not mean tracking passes stage
-acceptance. Physical staging checks remain required before a tracking release.

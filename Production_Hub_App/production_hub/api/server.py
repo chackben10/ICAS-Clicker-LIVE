@@ -27,7 +27,7 @@ def create_app(context):
 
     from production_hub.api.routes import (
         admin,
-        camera_tracking,
+        camera,
         health,
         obs,
         presets,
@@ -235,7 +235,7 @@ def create_app(context):
 
     for route_factory in (
         health.router,
-        camera_tracking.router,
+        camera.router,
         propresenter.router,
         presets.router,
         scoreboard.router,

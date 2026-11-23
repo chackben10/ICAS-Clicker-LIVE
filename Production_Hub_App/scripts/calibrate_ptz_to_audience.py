@@ -10,7 +10,6 @@ APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from production_hub.app.dev_launcher import DEV_CHILD_ARGUMENT
 from production_hub.calibration.store import CalibrationRegistry
 from production_hub.core.config.repository import default_app_root
 from scripts.build_camera_sync_map import main as build_sync_map
@@ -55,7 +54,6 @@ def main(arguments: list[str] | None = None) -> int:
     print("Step 1/4 · Capturing direct Audience-to-PTZ reference…", flush=True)
     reference_code = calibrate_reference(
         [
-            DEV_CHILD_ARGUMENT,
             "--data-dir",
             str(data_root),
             "--output",

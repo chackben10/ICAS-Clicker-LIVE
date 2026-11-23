@@ -14,31 +14,25 @@ These instructions apply to every change in this repository.
   Quick adds two 213-scenario browser passes and a Swift build; it costs about five
   minutes and must not be the gate on every handback.
 - Run the relevant live scenarios when a change affects ProPresenter, OBS, MIDI,
-  VISCA, Panasonic PTZ, NDI/video, tracking, or macOS application lifecycle.
+  VISCA, Panasonic PTZ, click-to-frame, NDI/video, or macOS application lifecycle.
 - A full live run must not skip an enabled capability. Missing hardware or
   permissions are a failed preflight, not a passing test.
 - Do not replace, weaken, or accept a benchmark baseline merely to hide a
   regression. Baseline changes require an explicit `--accept-baseline` run and
   a written explanation in the change summary.
 
-## Staging before production
+## Trying a change before production
 
-- `Production Hub Dev` is the staging application. Open it from Applications
-  (installed by `Production_Hub_App/scripts/install_dev_app.py`), or run
-  `/Library/Frameworks/Python.framework/Versions/3.12/bin/python3 Production_Hub_App/main.py`
-  (a bare `python3` may be a Python without the requirements). It loads the
-  live source tree under its own bundle identity (`org.icas.productionhub.dev`)
-  and its own privacy grants.
-- Exercise every change there, against the real cameras, ProPresenter, and NDI
-  sources, before it goes anywhere near the installed release.
-- The installed `/Applications/Production Hub.app` is production. Do not
-  rebuild or reinstall it to try something out; that is what staging is for.
-  Promote only after the quick suite passes and the change is ready for a
-  service, and never mid-service.
-- Do not remove or bypass the development launcher
-  (`production_hub/app/dev_launcher.py`). Losing it means testing against the
-  release bundle, which costs a full build per edit and puts the release's
-  permissions at risk.
+- There is no staging app. Production Hub Dev and its development launcher
+  were removed with PTZ subject tracking (2026-11); do not bring them back.
+- A change is checked by the automated suites first. To try it on the real
+  rig, build a local release bundle without installing it
+  (`Production_Hub_App/scripts/build_macos_app.py --no-install`, which writes
+  `Production_Hub_App/dist/Production Hub.app`) and open that, only when no
+  service is running. The full live run does the same.
+- The installed `/Applications/Production Hub.app` is production. Promote only
+  after the quick suite passes and the change is ready for a service, and
+  never mid-service.
 
 ## Performance work is measured, not asserted
 

@@ -45,9 +45,8 @@ from production_hub.integrations.scoreboard.service import ScoreboardService
 from production_hub.state.state_repository import RuntimeStateRepository
 from production_hub.state.undo_manager import UndoManager
 from production_hub.video.service import VideoService
-from production_hub.tracking.ptz_automation import PtzAutomationService
+from production_hub.tracking.click_to_frame import ClickToFrameService
 from production_hub.integrations.stream_deck import StreamDeckService
-from production_hub.integrations.visca.tracking_toggle import ViscaAutofocusTrackingToggle
 
 
 @dataclass
@@ -71,11 +70,10 @@ class ApplicationContext:
     logger: StructuredLogger
     undo_manager: UndoManager
     video: VideoService
-    ptz_automation: PtzAutomationService
+    click_to_frame: ClickToFrameService
     press_to_cue: PressToCueRecorder
     propresenter_resources: ProPresenterResourceSampler
     stream_deck: StreamDeckService
-    subject_tracking_control: ViscaAutofocusTrackingToggle | None = None
 
 
 def _workspace_root() -> Path:
@@ -149,15 +147,13 @@ def build_context(data_dir: Path | None = None) -> ApplicationContext:
         logger,
         config.integrations.camera_tracking,
     )
-    ptz_automation = PtzAutomationService(
+    click_to_frame = ClickToFrameService(
         video,
         panasonic,
         config.integrations.camera_tracking,
         paths.root,
         logger,
     )
-    ptz_automation.start()
-    video.add_shutdown_callback(ptz_automation.shutdown)
 
     # Press-to-cue is always on: the distribution across a real service is the
     # evidence that a change helped, and it costs one subtraction per press.
@@ -184,13 +180,11 @@ def build_context(data_dir: Path | None = None) -> ApplicationContext:
         logger=logger,
         undo_manager=undo_manager,
         video=video,
-        ptz_automation=ptz_automation,
+        click_to_frame=click_to_frame,
         press_to_cue=press_to_cue,
         propresenter_resources=propresenter_resources,
         stream_deck=StreamDeckService(paths),
     )
-    context.subject_tracking_control = ViscaAutofocusTrackingToggle(context)
-    video.add_shutdown_callback(context.subject_tracking_control.shutdown)
 
     register_action_handlers(context, router)
     seed_initial_health(context)
@@ -213,43 +207,21 @@ def ensure_required_endpoints(endpoints: list[EndpointDefinition]) -> list[Endpo
 
 
 def ensure_camera_calibration_defaults(config, data_root: Path) -> bool:
-    """Migrate drawings, calibration metadata, and legacy performance defaults."""
+    """Migrate legacy Camera Sync performance defaults."""
 
-    from production_hub.calibration.review import load_active_calibration_review
-
-    review = load_active_calibration_review(data_root)
-    reference = review.created_at if review is not None else ""
     changed = False
-    tracking = config.integrations.camera_tracking
+    sync = config.integrations.camera_tracking
     # These were the original relocalizer defaults.  The fixed-camera drift
-    # guard remained accurate at 640px in the sanctuary reference, while the
-    # old 1280px/1Hz SIFT pass was the dominant tracking-on CPU cost.  Migrate
-    # only the exact legacy pair so deliberate operator tuning is preserved.
+    # guard remained accurate at 640px in the sanctuary reference at a fraction
+    # of the CPU.  Migrate only the exact legacy pair so deliberate operator
+    # tuning is preserved.
     if (
-        tracking.relocalization_maximum_width == 1280
-        and tracking.relocalization_fps == 1.0
+        sync.relocalization_maximum_width == 1280
+        and sync.relocalization_fps == 1.0
     ):
-        tracking.relocalization_maximum_width = 640
-        tracking.relocalization_fps = 0.5
+        sync.relocalization_maximum_width = 640
+        sync.relocalization_fps = 0.5
         changed = True
-    retained_regions = [
-        region
-        for region in tracking.scene_regions
-        if region.generation_method != "cross_camera_structural_plane"
-    ]
-    if len(retained_regions) != len(tracking.scene_regions):
-        tracking.scene_regions = retained_regions
-        changed = True
-    for region in tracking.scene_regions:
-        if region.id == "suggested-podium-v1" and region.kind == "custom":
-            region.kind = "podium"
-            changed = True
-        if region.source == "audience" and region.coordinate_space != "calibration_reference":
-            region.coordinate_space = "calibration_reference"
-            changed = True
-        if region.source == "audience" and not region.calibration_reference and reference:
-            region.calibration_reference = reference
-            changed = True
     return changed
 
 
@@ -791,7 +763,6 @@ def register_action_handlers(context: ApplicationContext, router: ActionRouter) 
 
     async def panasonic_recall_preset(action: ActionDefinition, action_context: dict[str, Any]) -> ActionResult:
         preset = int(param(action, action_context, "preset", 0))
-        context.ptz_automation.manual_override(f"Endpoint recalled preset {preset:02d}")
         ok = await context.panasonic.recall_preset(preset)
         if not ok:
             return ActionResult(action.action_type, False, "camera preset recall failed", {"preset": preset})
@@ -799,7 +770,6 @@ def register_action_handlers(context: ApplicationContext, router: ActionRouter) 
 
     async def panasonic_save_preset(action: ActionDefinition, action_context: dict[str, Any]) -> ActionResult:
         preset = int(param(action, action_context, "preset", 0))
-        context.ptz_automation.manual_override(f"Endpoint saved preset {preset:02d}")
         ok = await context.panasonic.save_preset(preset)
         if not ok:
             return ActionResult(action.action_type, False, "camera preset save failed", {"preset": preset})
@@ -808,7 +778,6 @@ def register_action_handlers(context: ApplicationContext, router: ActionRouter) 
     async def panasonic_send_command(action: ActionDefinition, action_context: dict[str, Any]) -> ActionResult:
         command = str(param(action, action_context, "command", ""))
         endpoint = str(param(action, action_context, "endpoint", "aw_ptz"))
-        context.ptz_automation.manual_override(f"Endpoint Panasonic command {command}")
         ok = await context.panasonic.send_command(command, endpoint)
         if not ok:
             return ActionResult(action.action_type, False, "camera command failed", {"command": command, "endpoint": endpoint})
