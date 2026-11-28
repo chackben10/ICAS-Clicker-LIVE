@@ -218,7 +218,8 @@
         "testing/tests/contracts/test_api_routes.py::test_auth_cors_logging_and_secret_redaction_contracts",
         "testing/tests/unit/test_stream_deck.py::test_stream_deck_state_and_atomic_configuration_contract",
         "testing/tests/unit/test_stream_deck.py::test_input_monitor_receipts_test_mode_auth_and_editable_styles",
-        "testing/tests/contracts/test_api_routes.py::test_camera_api_reports_camera_sync_without_moving_anything"
+        "testing/tests/contracts/test_api_routes.py::test_camera_api_reports_camera_sync_without_moving_anything",
+        "testing/tests/unit/test_stream_pause.py::test_pause_api_holds_all_hub_presets_custom_transitions_and_auto_show"
       ],
       "features": [
         "GET /",
@@ -289,7 +290,9 @@
         "POST /api/stream-deck/input",
         "POST /api/stream-deck/input-result",
         "GET /api/stream-deck/inputs",
-        "POST /api/stream-deck/test-mode"
+        "POST /api/stream-deck/test-mode",
+        "GET /pause-stream",
+        "POST /pause-stream"
       ]
     },
     "web_controls": {
@@ -316,7 +319,12 @@
         "testing/tests/desktop/test_stream_deck_editor.py::test_editor_styles_choices_and_physical_input_monitor",
         "testing/tests/unit/test_stream_deck.py::test_production_hub_keeps_dev_test_mode_and_receipts_out_of_release",
         "testing/tests/desktop/test_stream_deck_editor.py::test_production_editor_has_setup_help_and_no_developer_monitor",
-        "testing/tests/unit/test_click_to_frame.py::test_a_saved_ptz_auto_track_key_loads_as_a_blank_key"
+        "testing/tests/unit/test_click_to_frame.py::test_a_saved_ptz_auto_track_key_loads_as_a_blank_key",
+        "testing/tests/unit/test_stream_pause.py::test_pause_remembers_latest_hub_scene_across_restart_and_reconnect",
+        "testing/tests/unit/test_stream_pause.py::test_failed_pause_or_resume_retains_hold_and_failed_storage_never_releases",
+        "testing/tests/unit/test_stream_pause.py::test_scene_requests_from_separate_event_loops_never_escape_pause",
+        "testing/tests/unit/test_stream_pause.py::test_existing_deck_gets_pause_below_status_without_overwriting_custom_keys",
+        "testing/tests/live/test_live_system.py::test_pause_stream_holds_obs_while_hub_cues_continue"
       ],
       "features": [
         "home_presets",
@@ -357,7 +365,11 @@
         "physical_control_coverage",
         "production_editor_without_dev_monitor",
         "production_setup_helper",
-        "production_bundled_installers"
+        "production_bundled_installers",
+        "pause_stream_toggle",
+        "obs_scene_hold_all_hub_cues",
+        "pause_persistence_and_latest_hub_resume",
+        "pause_scene_alias_compatibility"
       ]
     }
   }

@@ -59,6 +59,23 @@ Connect the deck by USB to the Hub Mac, install Elgato Stream Deck and the suppl
 
 ## Export and verification
 
+Pause Stream is a single-press toggle below Status. ON shows a red pause symbol
+and ON badge; OFF restores the latest OBS scene requested by a Hub cue or
+Auto-Show. While ON, camera, slides, logos, announcements, macros and other Hub
+commands continue their ProPresenter work. All Hub OBS scene requests, including
+custom transitions, update the resume destination without leaving the pause
+scene. Resuming changes OBS only, without replaying ProPresenter actions.
+
+The pause flag and latest Hub scene persist across Hub restarts. Startup and the
+existing OBS connection watchdog reassert the hold after reconnecting. Direct
+OBS scene changes never become the resume destination. The scene is named
+`Pause Stream`, with compatibility for existing profiles whose OBS Scenes list
+uses `Stream Pause`. A failed release keeps the hold enabled and reports an
+error. Install both the updated Hub and Stream Deck plugin 1.2.0; keep the
+existing Elgato profile. Existing layouts receive the new key only if the slot
+below Status is blank. Otherwise choose **Pause Stream** for a key in Hub's
+Stream Deck editor and Apply layout. Existing custom keys are preserved.
+
 To export from source without launching the app, run the following from the repository root. The destination below is an ignored build-output directory.
 
 ```sh

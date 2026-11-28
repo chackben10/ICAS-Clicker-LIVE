@@ -207,6 +207,44 @@ def test_configured_propresenter_obs_and_input_assets(live_config) -> None:
     assert referenced_sources <= list_keys
 
 
+def test_pause_stream_holds_obs_while_hub_cues_continue(live_config) -> None:
+    # The full runner captures/restores ProPresenter, OBS and durable Hub state
+    # before this suite and refuses to run without that recovery snapshot.
+    status, before, _ = request(live_config, '/pause-stream')
+    assert status == 200
+    status, program, _ = request(live_config, '/scene/current')
+    assert status == 200
+    original_scene = program['currentProgramSceneName']
+    try:
+        status, pause, _ = request(live_config, '/pause-stream', method='POST', payload={'enabled': True})
+        assert status == 200, pause
+        for preset, expected in [('camera', 'PTZ Camera'), ('show_slides', 'ProPresenter Input')]:
+            status, result, _ = request(live_config, '/preset', method='POST', payload={'preset': preset})
+            assert status == 200, result
+            status, actual, _ = request(live_config, '/scene/current')
+            assert status == 200 and actual['currentProgramSceneName'] == pause['scene']
+            status, state, _ = request(live_config, '/pause-stream')
+            assert status == 200 and state['resumeScene'] == expected
+        status, result, _ = request(live_config, '/pause-stream', method='POST', payload={'enabled': False})
+        assert status == 200, result
+        status, actual, _ = request(live_config, '/scene/current')
+        assert status == 200 and actual['currentProgramSceneName'] == 'ProPresenter Input'
+    finally:
+        # Restore the output immediately as well as the runner's final full
+        # recovery. Never leave this test's hold armed after an assertion fails.
+        try:
+            if before['enabled']:
+                status, result, _ = request(live_config, '/pause-stream', method='POST', payload={'enabled': True})
+                assert status == 200, result
+            scene = before.get('resumeScene') if before['enabled'] else original_scene
+            if scene and scene != before['scene']:
+                status, result, _ = request(live_config, '/scene/set?' + urllib.parse.urlencode({'name': scene}))
+                assert status == 200, result
+        finally:
+            status, result, _ = request(live_config, '/pause-stream', method='POST', payload={'enabled': before['enabled']})
+            assert status == 200, result
+
+
 def _endpoint_seed(
     endpoint,
     config,

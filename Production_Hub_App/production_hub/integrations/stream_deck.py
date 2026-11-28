@@ -36,6 +36,7 @@ COMMANDS = {
     "focus": "Focus Time",
     "settings": "Settings",
     "status": "Status",
+    "pause_stream": "Pause Stream",
 }
 # Keys whose feature was removed load as blank keys instead of failing the
 # whole layout: "tracking" was the PTZ Auto-Track toggle (removed 2026-11).
@@ -57,7 +58,7 @@ DIALS = {
     "playlist": "Pad Playlist",
     "status": "Status",
 }
-ICONS = ["cue", "broadcast", "broadcast_stop", "camera", "slides", "logo", "testimonies", "macro", "folder", "audio", "audio_clear", "toggle", "clear", "status", "setup", "focus", "clicker", "home", "back", "previous", "next", "refresh", "history"]
+ICONS = ["cue", "broadcast", "broadcast_stop", "camera", "slides", "logo", "testimonies", "macro", "folder", "audio", "audio_clear", "toggle", "pause", "clear", "status", "setup", "focus", "clicker", "home", "back", "previous", "next", "refresh", "history"]
 DEFAULT_STYLES = {
     "cue": {"accent":"#79c4ff", "background":"#222c39"},
     "service_logo": {"accent":"#79c4ff", "background":"#223346"},
@@ -78,6 +79,7 @@ def default_slots() -> list[dict]:
         0: "stream_beginning", 1: "camera", 2: "show_slides", 3: "service_logo",
         4: "testimonies", 5: "ending_stream", 7: "nsc_setup", 8: "status",
         10: "camera_clear", 11: "clear_slide", 12: "logo_clear",
+        17: "pause_stream",
         18: "auto_show", 19: "clicker", 20: "focus",
         22: "pads", 23: "macro", 31: "clear_pads",
     }
@@ -95,7 +97,7 @@ def default_slots() -> list[dict]:
             "testimonies": "testimonies", "macro": "macro", "status": "status",
             "stream_beginning": "broadcast", "ending_stream": "broadcast_stop", "nsc_setup": "setup",
             "camera_clear": "camera", "logo_clear": "logo", "clear_pads": "audio_clear",
-            "focus": "focus", "clicker": "clicker", "pads": "audio",
+            "focus": "focus", "clicker": "clicker", "pads": "audio", "pause_stream": "pause",
         }.get(command, icon)
         color = ("#602a39" if command in {"clear_slide", "clear_pads"} else
                  "#3a3020" if command in {"stream_beginning", "ending_stream", "nsc_setup"} else
@@ -189,6 +191,14 @@ class StreamDeckService:
             StreamDeckConfig, paths.automatic_backups_dir,
         )
         self._config = self.repository.load()
+        # Add the new control below Status only when that position is unused.
+        # Existing custom keys and layouts that already include it are preserved.
+        if not any(slot['command'] == 'pause_stream' for slot in self._config.slots):
+            status = next((i for i, slot in enumerate(self._config.slots) if slot['command'] == 'status'), None)
+            if status is not None and status + 9 < 36 and self._config.slots[status + 9]['command'] == 'blank':
+                self._config.slots[status + 9] = dict(_blank_slot(), command='pause_stream', label='Pause Stream', icon='pause', color='#222c39')
+                self._config.revision += 1
+                self.repository.save(self._config)
         self._events = deque(maxlen=200)
         self._sequence = 0
         self._input_settings = AtomicJsonRepository(paths.config_dir / "stream_deck_input_test.json", StreamDeckInputSettings, StreamDeckInputSettings, paths.automatic_backups_dir)

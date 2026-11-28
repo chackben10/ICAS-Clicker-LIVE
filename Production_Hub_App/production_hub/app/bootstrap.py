@@ -127,7 +127,7 @@ def build_context(data_dir: Path | None = None) -> ApplicationContext:
     scoreboard_repo = ScoreboardRepository(paths.state_dir, paths.automatic_backups_dir)
 
     propresenter = ProPresenterService(config.integrations.propresenter)
-    obs = ObsService(config.integrations.obs)
+    obs = ObsService(config.integrations.obs, runtime_state_repo)
     panasonic = PanasonicAwpService(config.integrations.panasonic)
     panasonic_presets = PanasonicPresetService(config.integrations.panasonic)
     scoreboard = ScoreboardService(scoreboard_repo, config.integrations.scoreboard)
@@ -658,13 +658,12 @@ def register_action_handlers(context: ApplicationContext, router: ActionRouter) 
             transition = ""
         duration_text = str(raw_duration).strip()
         duration = int(duration_text) if duration_text and not duration_text.startswith("{{") else None
-        if transition:
-            await context.obs.set_transition(transition, duration)
-            await context.obs.client.call("set_current_program_scene", scene)
-            context.obs.current_scene = scene
-            return await _action_ok(action, "OBS scene set", {"scene": scene, "transition": transition, "durationMs": duration})
         use_policy = str(param(action, action_context, "transition_policy", True)).lower() not in {"0", "false", "no", "off"}
-        await context.obs.set_scene(scene, use_policy=use_policy)
+        if transition:
+            await context.obs.set_scene(scene, use_policy=use_policy, transition_name=transition, duration_ms=duration)
+            return await _action_ok(action, "OBS scene set", {"scene": scene, "transition": transition, "durationMs": duration})
+        else:
+            await context.obs.set_scene(scene, use_policy=use_policy)
         return await _action_ok(action, "OBS scene set", {"scene": scene})
 
     async def obs_get_current_scene(action: ActionDefinition, action_context: dict[str, Any]) -> ActionResult:

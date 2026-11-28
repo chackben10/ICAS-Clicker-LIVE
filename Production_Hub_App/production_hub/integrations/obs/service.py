@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import threading
+from contextlib import asynccontextmanager
 from typing import Any
 
 from production_hub.core.config.models import ObsConfig
 from production_hub.integrations.obs.client import ObsClient
 from production_hub.integrations.obs.models import ObsSceneItem
 from production_hub.integrations.obs.scene_mapping import find_rule, rule_payload, rule_signature, transition_for_scene
+from production_hub.state.state_repository import RuntimeStateRepository
+
+PAUSE_SCENE = "Pause Stream"
 
 
 class ObsTemporarilyNotReady(RuntimeError):
@@ -18,18 +24,69 @@ def _is_obs_not_ready(exc: Exception) -> bool:
 
 
 class ObsService:
-    def __init__(self, config: ObsConfig) -> None:
+    def __init__(self, config: ObsConfig, runtime_state_repo: RuntimeStateRepository | None = None) -> None:
         self.config = config
+        # Older booth profiles call the same scene "Stream Pause". Prefer the
+        # operator's requested spelling when both names are configured.
+        self.pause_scene = "Stream Pause" if "Stream Pause" in config.known_scenes and PAUSE_SCENE not in config.known_scenes else PAUSE_SCENE
         self.client = ObsClient(config)
         self.scene_item_cache: dict[tuple[str, str], int] = {}
         self.last_scene_items: dict[str, list[ObsSceneItem]] = {}
         self.current_scene = ""
         self.last_visibility_signature = ""
+        self.runtime_state_repo = runtime_state_repo
+        saved = runtime_state_repo.load() if runtime_state_repo else None
+        self._pause_state = (bool(saved.stream_paused), saved.stream_resume_scene) if saved else (False, "")
+        # The API and automation runner use separate event loops. Serialize scene
+        # changes across both without blocking either loop during OBS I/O.
+        self._scene_lock = threading.Lock()
+
+    @asynccontextmanager
+    async def _scene_operation(self):
+        while not self._scene_lock.acquire(blocking=False):
+            await asyncio.sleep(0.01)
+        try:
+            yield
+        finally:
+            self._scene_lock.release()
+
+    def pause_state(self) -> dict:
+        enabled, resume_scene = self._pause_state
+        return {"enabled": enabled, "scene": self.pause_scene, "resumeScene": resume_scene,
+                "obsScene": self.current_scene}
+
+    def _save_pause_state(self, enabled: bool, resume_scene: str) -> None:
+        if (enabled, resume_scene) == self._pause_state:
+            return
+        if self.runtime_state_repo:
+            def mutate(state):
+                state.stream_paused = enabled
+                state.stream_resume_scene = resume_scene
+            self.runtime_state_repo.update(mutate)
+        self._pause_state = (enabled, resume_scene)
 
     async def connect(self) -> bool:
-        return await self.client.connect()
+        async with self._scene_operation():
+            connected = await self.client.connect()
+            self.current_scene = ""
+            if connected and self._pause_state[0]:
+                try:
+                    await self._set_scene(self.pause_scene)
+                except Exception as exc:
+                    self.client.mark_error(str(exc))
+                    return False
+            return connected
 
     async def get_current_scene(self) -> str:
+        async with self._scene_operation():
+            await self._read_current_scene()
+            # The existing connection watchdog restores the hold after an OBS
+            # restart or an external scene change. Reading never changes intent.
+            if self._pause_state[0]:
+                await self._set_scene(self.pause_scene)
+            return self.current_scene
+
+    async def _read_current_scene(self) -> str:
         data = await self.client.call("get_current_program_scene")
         scene = getattr(data, "current_program_scene_name", "") or getattr(data, "currentProgramSceneName", "")
         self.current_scene = str(scene or self.current_scene)
@@ -44,14 +101,62 @@ class ObsService:
             except Exception:
                 pass
 
-    async def set_scene(self, scene_name: str, use_policy: bool = True) -> bool:
+    async def set_stream_pause(self, enabled: bool) -> dict:
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        async with self._scene_operation():
+            await self._set_stream_pause(enabled)
+            return self.pause_state()
+
+    async def _set_stream_pause(self, enabled: bool) -> None:
+        paused, resume_scene = self._pause_state
+        if enabled:
+            if not resume_scene:
+                resume_scene = await self._read_current_scene()
+                if not resume_scene or resume_scene == self.pause_scene:
+                    raise ValueError("Select a Hub cue before pausing so there is a scene to resume")
+            # Persist the hold before OBS I/O. Failures remain visibly paused and
+            # subsequent Hub cues cannot accidentally release the stream.
+            self._save_pause_state(True, resume_scene)
+            await self._set_scene(self.pause_scene)
+        elif paused:
+            if not resume_scene or resume_scene == self.pause_scene:
+                raise ValueError("Select a Hub cue before resuming the stream")
+            await self._set_scene(resume_scene)
+            try:
+                self._save_pause_state(False, resume_scene)
+            except Exception:
+                # A failed durable release must not leave the live output out of
+                # agreement with the persisted hold.
+                self.current_scene = ""
+                await self._set_scene(self.pause_scene)
+                raise
+
+    async def set_scene(self, scene_name: str, use_policy: bool = True, *,
+                        transition_name: str = "", duration_ms: int | None = None) -> bool:
+        async with self._scene_operation():
+            if scene_name == self.pause_scene:
+                await self._set_stream_pause(True)
+                return True
+            if not scene_name.strip():
+                raise ValueError("Scene name is required")
+            paused = self._pause_state[0]
+            self._save_pause_state(paused, scene_name)
+            if paused:
+                # Update only the resume destination, never the paused output's
+                # transition or the ProPresenter side of the cue.
+                return await self._set_scene(self.pause_scene)
+            return await self._set_scene(scene_name, use_policy, transition_name, duration_ms)
+
+    async def _set_scene(self, scene_name: str, use_policy: bool = True,
+                         transition_name: str = "", duration_ms: int | None = None) -> bool:
         # Auto Show can request the same scene for every cue. Avoid repeatedly
         # resetting OBS's transition and program scene when nothing changed.
-        if self.current_scene == scene_name:
+        if self.current_scene == scene_name and not transition_name:
             return True
-        transition = self.config.default_transition
-        duration: int | None = None
-        if use_policy:
+        transition = transition_name or self.config.default_transition
+        duration = duration_ms
+        if use_policy and not transition_name:
             transition, duration = transition_for_scene(self.config, scene_name, self.current_scene)
         try:
             await self.set_transition(transition, duration)

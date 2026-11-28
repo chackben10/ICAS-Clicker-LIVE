@@ -25,6 +25,7 @@ def router(context) -> APIRouter:
             },
             "integrations": [item.to_dict() for item in context.health_monitor.integration_list()],
             "obsScene": context.obs.current_scene,
+            "pauseStream": context.obs.pause_state()["enabled"],
         }
 
     @api.post("/config")

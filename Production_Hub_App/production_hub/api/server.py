@@ -205,6 +205,7 @@ def create_app(context):
                 if "*" not in allowed_origins and "origin" not in vary.lower():
                     response.headers["Vary"] = f"{vary}, Origin" if vary else "Origin"
             if request.url.path in {
+                "/pause-stream",
                 "/clicker-presentation-activation",
                 "/presentation-focus-time",
                 "/active-presentation",

@@ -207,7 +207,7 @@ export class HubDeck {
                 const values = key === 'macro' ? this.lists.macros : this.lists.logos;
                 subtitle = values.find(value => value.value === (this.preview[key] ?? selections[key]))?.label || (key === 'macro' ? (this.preview[key] ?? selections[key]) : '') || 'Choose item';
             }
-            const toggle = { auto_show: this.state?.autoShow, clicker: this.state?.clicker, focus: this.state?.focus?.enabled };
+            const toggle = { auto_show: this.state?.autoShow, clicker: this.state?.clicker, focus: this.state?.focus?.enabled, pause_stream: this.state?.pauseStream };
             if (Object.hasOwn(toggle, cell.command)) subtitle = toggle[cell.command] === undefined ? 'Unknown' : toggle[cell.command] ? 'ON' : 'OFF';
             const chosen = cell.command === 'select' && selections[cell.selection] === cell.value;
             if (cell.command === 'select') subtitle = chosen ? 'Selected' : 'Tap to choose';
@@ -296,8 +296,8 @@ export class HubDeck {
             result = await this.request('/audio/trigger', { playlist: cell.playlist, track: cell.track });
         } else if (command === 'clear_pads') {
             result = await this.request('/audio/clear', {});
-        } else if (['auto_show', 'clicker', 'focus'].includes(command)) {
-            const route = { auto_show: '/auto-show', clicker: '/clicker-presentation-activation', focus: '/presentation-focus-time' }[command];
+        } else if (['auto_show', 'clicker', 'focus', 'pause_stream'].includes(command)) {
+            const route = { auto_show: '/auto-show', clicker: '/clicker-presentation-activation', focus: '/presentation-focus-time', pause_stream: '/pause-stream' }[command];
             const current = await this.request(route);
             result = await this.request(route, { enabled: !current.enabled });
         } else if (command.startsWith('endpoint:')) {
@@ -450,7 +450,7 @@ export function keyImage(cell) {
     const combined = ['camera_clear', 'logo_clear'].includes(command);
     const clearing = ['clear_slide', 'clear_pads'].includes(command);
     const selected = ['service_logo', 'testimonies', 'macro', 'logo_clear', 'open_playlist'].includes(command) || (command === 'info' && !!cell.subtitle);
-    const toggle = ['auto_show', 'clicker', 'focus'].includes(command);
+    const toggle = ['auto_show', 'clicker', 'focus', 'pause_stream'].includes(command);
     const gold = ['stream_beginning', 'ending_stream', 'nsc_setup'].includes(command);
     const purple = ['service_logo', 'testimonies', 'logo_clear', 'macro', 'pads', 'open_playlist', 'play_track'].includes(command);
     const neutral = command === 'status' || cell.statusTile;
@@ -460,6 +460,7 @@ export function keyImage(cell) {
     const style = cell.styles?.[group];
     const configuredAccent = cell.accent || style?.accent;
     if (!cell.health && !cell.disabled && /^#[0-9a-f]{6}$/i.test(configuredAccent || '')) accent = configuredAccent;
+    if (command === 'pause_stream' && cell.subtitle === 'ON') accent = '#ff95a6';
     const fallback = command === 'blank' ? '#151a21' : clearing ? '#602a39' : gold ? '#3a3020' : neutral ? '#2c323c' : purple ? '#292638' : '#222c39';
     const background = cell.menuStyle && /^#[0-9a-f]{6}$/i.test(style?.background || '') ? style.background : /^#[0-9a-f]{6}$/i.test(cell.color) ? cell.color : fallback;
     const label = cell.label;
@@ -468,7 +469,7 @@ export function keyImage(cell) {
     const displaySelection = command === 'macro' && String(cell.subtitle).length > 20 ? String(cell.subtitle).replace(/ Macro$/, '') : cell.subtitle;
     const subtitle = status ? [] : lines(displaySelection, 20, 2).filter(Boolean);
     const text = (value, y, size, color = cell.disabled ? '#758293' : '#f3f7fc', weight = 600) => `<text x="72" y="${y}" text-anchor="middle" fill="${color}" font-family="Arial,sans-serif" font-weight="${weight}" font-size="${size}">${escapeXml(value)}</text>`;
-    const defaultIcon = { stream_beginning:'broadcast', ending_stream:'broadcast_stop', nsc_setup:'setup', camera_clear:'camera', logo_clear:'logo', clear_pads:'audio_clear', clear_slide:'clear', testimonies:'testimonies', focus:'focus', clicker:'clicker', auto_show:'toggle', pads:'audio' }[command] || 'cue';
+    const defaultIcon = { stream_beginning:'broadcast', ending_stream:'broadcast_stop', nsc_setup:'setup', camera_clear:'camera', logo_clear:'logo', clear_pads:'audio_clear', clear_slide:'clear', testimonies:'testimonies', focus:'focus', clicker:'clicker', auto_show:'toggle', pads:'audio', pause_stream:'pause' }[command] || 'cue';
     const iconName = cell.icon || defaultIcon;
     const size = selected ? 62 : toggle ? 68 : 76;
     const cy = selected ? 31 : toggle ? 37 : combined ? 43 : 40;
@@ -506,7 +507,8 @@ export function keyImage(cell) {
             // Picker and status tiles render their own names and state above.
         } else if (status) {
             const on = cell.subtitle === 'ON';
-            content += `<rect x="42" y="119" width="60" height="21" rx="5" fill="${on ? '#285641' : '#151c25'}"/>${text(cell.subtitle, 134, 13, on ? '#a5f0c9' : '#c5ceda')}`;
+            const paused = command === 'pause_stream' && on;
+            content += `<rect x="42" y="119" width="60" height="21" rx="5" fill="${paused ? '#602a39' : on ? '#285641' : '#151c25'}"/>${text(cell.subtitle, 134, 13, paused ? '#ffc3ce' : on ? '#a5f0c9' : '#c5ceda')}`;
         } else if (subtitle.length) {
             const y = combined ? 105 : selected ? 116 : 127;
             content += subtitle.map((value, i) => text(value, y + i * 13, selected ? 11.5 : 11, '#c0cede', 500)).join('');
@@ -522,6 +524,7 @@ export function padName(value) {
 }
 
 const NEW_ICONS = {
+    pause:'<rect x="24" y="16" width="16" height="68" rx="3"/><rect x="60" y="16" width="16" height="68" rx="3"/>',
     history:'<path d="M15 35A37 37 0 1 1 13 65M15 12V35H39M50 29V53L67 65"/>',
     back:'<path d="M50 18L18 50 50 82M20 50H88"/>',
     home:'<path d="M9 47L50 12 91 47M23 38V88H77V38M42 88V62H58V88"/>',

@@ -24,6 +24,8 @@ class RuntimeState(JsonModel):
     auto_show_enabled: bool = False
     clicker_presentation_activation_enabled: bool = True
     current_obs_scene: str = ""
+    stream_paused: bool = False
+    stream_resume_scene: str = ""
     current_propresenter_look: str = ""
     current_active_audio: str = ""
     current_profile: str = "Default Profile"

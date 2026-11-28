@@ -92,6 +92,7 @@ def test_stream_deck_setup_export_contains_all_keys_dials_and_offline_assets(tmp
         assert dials['Actions']['5,0']['Settings'] == {'slot': 5}
         for controller in page['Controllers']:
             for action in controller['Actions'].values():
+                assert action['Plugin']['Version'] == manifest['Version']
                 assert action['States'][0]['Title'] == ''
                 assert action['States'][0]['ShowTitle'] is (controller['Type'] == 'Encoder')
     assert (plugin_source() / 'engine.mjs').is_file()
@@ -141,6 +142,7 @@ def test_requested_operator_layout_and_blank_dials() -> None:
         7: ('nsc_setup', 'NSC Setup'), 8: ('status', 'Status'),
         10: ('camera_clear', 'Camera'), 11: ('clear_slide', 'Clear Slide'),
         12: ('logo_clear', 'Service Logo'), 18: ('auto_show', 'Auto-Show'),
+        17: ('pause_stream', 'Pause Stream'),
         19: ('clicker', 'Clicker Can Present'), 20: ('focus', 'Focus Time'),
         22: ('pads', 'Pads'),
         23: ('macro', 'Run Macro'), 31: ('clear_pads', 'Clear Music'),

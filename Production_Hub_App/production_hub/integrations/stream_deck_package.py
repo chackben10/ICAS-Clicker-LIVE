@@ -20,11 +20,12 @@ def plugin_source() -> Path:
 
 def profile_bytes() -> bytes:
     """One fixed Elgato page, with Hub menus rendered into the same slots."""
+    version = json.loads((plugin_source() / 'manifest.json').read_text())['Version']
     def action(index: int, controller: str) -> dict:
         return {
             'ActionID': str(uuid5(UUID(PROFILE_ID), f'{controller}-{index}')),
             'Name': 'Production Hub', 'UUID': f'{PLUGIN_ID}.slot',
-            'Plugin': {'Name': 'Production Hub', 'UUID': PLUGIN_ID, 'Version': '1.1.0.0'},
+            'Plugin': {'Name': 'Production Hub', 'UUID': PLUGIN_ID, 'Version': version},
             'Settings': {'slot': index}, 'State': 0,
             'States': [{'Title': '', 'ShowTitle': controller == 'Encoder',
                         'FontSize': 12, 'TitleAlignment': 'middle'}],

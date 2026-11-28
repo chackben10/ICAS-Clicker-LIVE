@@ -3,7 +3,7 @@
   "Name": "Production Hub",
   "Description": "Local service cues, pads and presentation settings.",
   "Author": "ICAS",
-  "Version": "1.1.1.0",
+  "Version": "1.2.0.0",
   "SDKVersion": 2,
   "CodePath": "plugin.mjs",
   "Nodejs": {

@@ -3,8 +3,9 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from production_hub.api.routes.camera import _require_privileged
 
 
 async def _obs_call(operation: Callable[[], Awaitable[Any]]) -> Any:
@@ -16,6 +17,19 @@ async def _obs_call(operation: Callable[[], Awaitable[Any]]) -> Any:
 
 def router(context) -> APIRouter:
     api = APIRouter()
+
+    @api.get("/pause-stream")
+    async def stream_pause_state():
+        return context.obs.pause_state()
+
+    @api.post("/pause-stream")
+    async def stream_pause_set(request: Request, payload: dict):
+        _require_privileged(request, context)
+        if type(payload.get("enabled")) is not bool:
+            raise HTTPException(status_code=422, detail="enabled must be a boolean")
+        async def operation() -> dict:
+            return await context.obs.set_stream_pause(payload["enabled"])
+        return await _obs_call(operation)
 
     @api.get("/scene/current")
     async def scene_current():
@@ -29,9 +43,7 @@ def router(context) -> APIRouter:
     async def scene_set(name: str, transition: str = "", duration: int | None = None):
         async def operation() -> dict:
             if transition:
-                await context.obs.set_transition(transition, duration)
-                await context.obs.client.call("set_current_program_scene", name)
-                context.obs.current_scene = name
+                await context.obs.set_scene(name, use_policy=True, transition_name=transition, duration_ms=duration)
             else:
                 await context.obs.set_scene(name, use_policy=True)
             return {"ok": True, "scene": name, "transition": transition or None, "durationMs": duration}

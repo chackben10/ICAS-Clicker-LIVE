@@ -10,7 +10,7 @@ function fixture() {
         dials: ['service_logo', 'testimony_logo', 'macro', 'focus', 'playlist', 'status'],
         selections: { service_logo: 'logo-1', testimony_logo: 'logo-2', macro: 'Worship', playlist: 'Pads' },
     };
-    const state = { config, inputMonitoring: true, autoShow: false, clicker: true, focus: { enabled: true, debounceSeconds: 10 } };
+    const state = { config, inputMonitoring: true, autoShow: false, clicker: true, pauseStream: false, focus: { enabled: true, debounceSeconds: 10 } };
     const responses = {
         '/api/stream-deck/state': state,
         '/service_logos': { items: [{ uuid: 'logo-1', name: 'Sunday' }, { uuid: 'logo-2', name: 'Testimony' }] },
@@ -19,6 +19,7 @@ function fixture() {
         '/audio/active': 'item: C (Major).wav', '/auto-show': { enabled: false },
         '/clicker-presentation-activation': { enabled: true },
         '/presentation-focus-time': { enabled: true, debounceSeconds: 10 },
+        '/pause-stream': { enabled: false },
     };
     const request = async (route, payload) => {
         calls.push([route, payload]);
@@ -113,7 +114,7 @@ test('removed choices block cue execution', async () => {
 
 for (const [command, route, enabled] of [
     ['auto_show', '/auto-show', true], ['clicker', '/clicker-presentation-activation', false],
-    ['focus', '/presentation-focus-time', false],
+    ['focus', '/presentation-focus-time', false], ['pause_stream', '/pause-stream', true],
 ]) {
     test('fresh desired state used for ' + command, async () => {
         const { deck, config, calls } = fixture();
@@ -123,6 +124,25 @@ for (const [command, route, enabled] of [
         assert.ok(calls.some(([path, body]) => path === route && body?.enabled === enabled));
     });
 }
+
+test('pause button uses fresh Hub state and clearly displays the active hold', async () => {
+    const {deck, config, state, calls, responses} = fixture();
+    config.slots[17] = {command:'pause_stream', label:'Pause Stream', icon:'pause'};
+    await deck.refresh();
+    assert.equal(deck.cells()[17].subtitle, 'OFF');
+    // Another controller paused after our last refresh: press must now resume.
+    responses['/pause-stream'].enabled = true;
+    state.pauseStream = true;
+    await deck.refresh();
+    assert.equal(deck.cells()[17].subtitle, 'ON');
+    const svg = Buffer.from(keyImage(deck.cells()[17]).split(',')[1], 'base64').toString();
+    assert.match(svg, /data-icon="pause"/);
+    assert.match(svg, /#ff95a6/);
+    assert.match(svg, />ON</);
+    await deck.press(17);
+    assert.deepEqual(calls.filter(([path, body]) => path === '/pause-stream' && body !== undefined), [['/pause-stream', {enabled:false}]]);
+    assert.equal(calls.filter(([path]) => path === '/preset').length, 0);
+});
 
 test('dials browse without running cues, push saves, and touch opens picker', async () => {
     const { deck, calls, state } = fixture();
